@@ -5,6 +5,7 @@ import {Check, ChevronsUpDown, Search, X} from 'lucide-react';
 import {modelApi} from '@/lib/api';
 import type {CatalogModel} from '@/lib/types';
 import type {Realm} from '@/lib/realm-context';
+import type {Platform} from '@/lib/platform-store';
 import {useT} from '@/lib/i18n/provider';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -20,8 +21,9 @@ import {cn} from '@/lib/utils';
  * 存储形态没变（仍是逗号/换行分隔的字符串），所以后端与既有密钥数据一行都不用动：
  * 勾选 = 往那个字符串里追加一个名字，取消 = 移除。
  *
- * 清单按**版本分组**展示（国内版 / 国际版）：白名单是在所选版本之内再收窄的，
- * 放在一起看不出哪个名字属于哪一版。
+ * 清单按**平台**取：密钥只允许 Trae 时只列 Trae 上游的模型；只允许 WorkBuddy
+ * 时按版本（国内版 / 国际版）分组。两个都勾时三组并列——拿 WorkBuddy 的目录
+ * 当 Trae 的候选，选中一个调用必然失败，比没有候选更糟。
  *
  * 校验仍由父组件在输入框失焦时触发（与本组件引入前一致）；勾选进来的名字来自清单，
  * 本身不可能写错，因此不必再查一次。
@@ -32,6 +34,7 @@ export function ModelWhitelistInput({
   onEdit,
   onBlur,
   realm,
+  platforms = [],
   placeholder,
   disabled = false,
 }: {
@@ -47,8 +50,10 @@ export function ModelWhitelistInput({
   onEdit?: () => void;
   /** 失焦：参数是**提交后**的白名单字符串（父组件据此校验已知/未知模型） */
   onBlur?: (next: string) => void;
-  /** 当前密钥的限定版本：清单里与它一致的那一组排在前面，便于先挑本版模型 */
+  /** 当前密钥的限定版本：WorkBuddy 清单里与它一致的那一组排在前面 */
   realm?: Realm | '';
+  /** 密钥允许的平台（表单勾选值）。空数组按 WorkBuddy 处理（兼容旧调用）。 */
+  platforms?: Platform[];
   placeholder?: string;
   disabled?: boolean;
 }) {
@@ -57,10 +62,13 @@ export function ModelWhitelistInput({
   const [draft, setDraft] = useState('');
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [catalog, setCatalog] = useState<{cn: CatalogModel[]; global: CatalogModel[]} | null>(null);
+  /** 清单分组：Trae 一组；WorkBuddy 按版本两组 */
+  const [catalog, setCatalog] = useState<{key: string; label: string; models: CatalogModel[]}[] | null>(null);
   /** 只看上游标注为「限时免费」的模型（issue #208）；tags 缺失时按不在免费目录处理 */
   const [freeOnly, setFreeOnly] = useState(false);
   const [failed, setFailed] = useState(false);
+  const needTrae = platforms.includes('trae');
+  const needWorkbuddy = platforms.length === 0 || platforms.includes('workbuddy');
 
   /** 勾选/取消：按当前顺序重建字符串（去重，保持用户看到的次序） */
   function emit(next: string[]) {
@@ -78,17 +86,35 @@ export function ModelWhitelistInput({
     emit(names.filter((n) => n !== name));
   }
 
-  /** 打开时（只拉一次）取两个版本的模型清单；取不到就如实说，不挡住手输 */
+  /** 打开时（只拉一次）取所允许平台的模型清单；单个平台失败不影响其它组 */
   async function ensureCatalog() {
     if (catalog || failed) return;
     try {
+      const jobs: Promise<{key: string; label: string; models: CatalogModel[]}>[] = [];
       // 用模型目录而不是 /api/models：只有目录条目带 tags（含「限时免费」），
       // 白名单的免费筛选依赖它。目录有后端缓存，打开弹窗时拉一次即可。
-      const [cn, global] = await Promise.all([
-        modelApi.catalog('cn'),
-        modelApi.catalog('global'),
-      ]);
-      setCatalog({cn: cn.models, global: global.models});
+      if (needWorkbuddy) {
+        jobs.push(modelApi.catalog('cn')
+          .then((r) => ({key: 'cn', label: t('realm.cn'), models: r.models})));
+        jobs.push(modelApi.catalog('global')
+          .then((r) => ({key: 'global', label: t('realm.global'), models: r.models})));
+      }
+      if (needTrae) {
+        // 必须带平台头：后端按平台返回清单，拿 WorkBuddy 的目录当 Trae 候选会选错。
+        jobs.push(modelApi.catalogForPlatform('trae')
+          .then((r) => ({key: 'trae', label: 'Trae', models: r.models})));
+      }
+      const settled = await Promise.allSettled(jobs);
+      const groups = settled
+        .filter((r): r is PromiseFulfilledResult<{key: string; label: string; models: CatalogModel[]}> =>
+          r.status === 'fulfilled')
+        .map((r) => r.value)
+        .filter((g) => g.models.length > 0);
+      if (!groups.length) {
+        setFailed(true);
+        return;
+      }
+      setCatalog(groups);
     } catch {
       setFailed(true);
     }
@@ -96,10 +122,9 @@ export function ModelWhitelistInput({
 
   // 与密钥「限定版本」一致的那一组排前面：国内版密钥最可能选的是国内版模型。
   const isFree = (m: CatalogModel) => (m.tags || []).some((tag) => tag.includes('免费'));
-  const groups: {key: Realm; label: string; models: CatalogModel[]}[] = [];
+  const groups: {key: string; label: string; models: CatalogModel[]}[] = [];
   if (catalog) {
-    groups.push({key: 'cn', label: t('realm.cn'), models: catalog.cn});
-    groups.push({key: 'global', label: t('realm.global'), models: catalog.global});
+    groups.push(...catalog.map((g) => ({...g})));
     // 排序要就地进行：写成 `[...].sort(...)` 会让 TS 把字面量的 key 推宽成 string，
     // 整个数组就不再是声明的那个类型（tsc 报过）。
     groups.sort((a, b) => (a.key === realm ? -1 : b.key === realm ? 1 : 0));

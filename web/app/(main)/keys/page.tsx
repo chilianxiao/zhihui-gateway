@@ -64,10 +64,11 @@ import {
  * 不是照抄后端 `PLATFORMS` 的排列 —— 这个数组只决定复选框顺序，
  * 不影响授权语义。授权语义由后端决定。
  *
- * 2026-11-19：qoder 已摘除（官方不再送积分）。2026-11-23：trae 主动下线。
- * 现在只剩 WorkBuddy —— 复选框实际只渲染一项。
+ * 2026-11-19：qoder 已摘除（官方不再送积分）。
+ * 2026-12-08：trae 重新启用（本地部署接的是 aiwork-server），复选框为
+ * WorkBuddy / Trae 两项。
  */
-const KEY_PLATFORM_OPTIONS = ['workbuddy'] as const;
+const KEY_PLATFORM_OPTIONS = ['workbuddy', 'trae'] as const;
 
 /**
  * 平台显示名。
@@ -1217,10 +1218,12 @@ export default function KeysPage() {
               <div className="space-y-1.5">
                 <Label className="text-[11px] text-muted-foreground">{t('keys.modelWhitelist')}</Label>
                 {/* 手输保留（清单里暂时没有的模型仍要能填），旁边给「从清单选择」：
-                    候选按版本分组，勾选即加入 —— 记不住名字、写错了等调用失败才发现的日子结束。 */}
+                    候选按密钥允许的平台/版本分组，勾选即加入 —— 记不住名字、写错了
+                    等调用失败才发现的日子结束。 */}
                 <ModelWhitelistInput
                   value={form.models}
                   realm={form.realm}
+                  platforms={form.platforms}
                   placeholder="glm-5.2, global:gpt-5.4"
                   onChange={(next) => {
                     setForm({...form, models: next});
@@ -1240,7 +1243,9 @@ export default function KeysPage() {
                       return;
                     }
                     try {
-                      const r = await keyApi.checkModels(names, form.realm || '');
+                      // 平台一起带上：只允许 Trae 的密钥按 Trae 清单判，
+                      // 否则 Doubao/Qwen 这些名字会被误报成「找不到」。
+                      const r = await keyApi.checkModels(names, form.realm || '', form.platforms);
                       setUnknownModels(r.checked ? r.unknown : null);
                     } catch {
                       setUnknownModels(null);   // 查不了就不显示，不编造

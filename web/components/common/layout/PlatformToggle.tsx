@@ -1,6 +1,6 @@
 'use client';
 
-import {Cloud, type LucideIcon} from 'lucide-react';
+import {Cloud, Sparkles, type LucideIcon} from 'lucide-react';
 import {motion} from 'motion/react';
 
 import {usePlatform, type Platform} from '@/lib/platform-context';
@@ -10,13 +10,8 @@ import {cn} from '@/lib/utils';
 /**
  * 平台切换。
  *
- * **2026-11-23：只剩 WorkBuddy 一个平台，切换器实际上不再需要。**
- * 这里仍保留组件与渲染逻辑，是因为它还被多处引用；当选项只有一个时
- * 直接返回 `null` —— 一个只有一项的「切换器」对用户是纯噪音。
- *
- * 历史沿革：`qoder` 于 2026-11-19 停止送积分、11-22 从网关移除；`trae` 于
- * 2026-11-23 主动下线。两者的 `Platform` 类型值仍保留（历史数据与死分支），
- * 但 UI 不再产出这些选项。
+ * 2026-12-08：本地部署重新接回 aiwork-server，`trae` 与 `workbuddy` 两项并列。
+ * 只有一项时不渲染（一个只有一项的「切换器」对用户是纯噪音）。
  *
  * 注意：这个 `options` 数组是**独立维护**的，不读 `lib/platform-store.ts` 的
  * `PLATFORMS`。改那边不会自动影响这里 —— 两处都要改。
@@ -30,6 +25,12 @@ export function PlatformToggle({compact = false}: {compact?: boolean}) {
       label: 'WorkBuddy',
       title: t('platform.workbuddyHint'),
       icon: Cloud,
+    },
+    {
+      id: 'trae',
+      label: 'Trae',
+      title: t('platform.traeHint'),
+      icon: Sparkles,
     },
   ];
 

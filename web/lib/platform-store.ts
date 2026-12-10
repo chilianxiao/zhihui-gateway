@@ -34,9 +34,8 @@
  * **2026-11-23：`PLATFORMS` 只剩 `workbuddy`** —— 网关收敛到一条线。
  *
  * - `qoder` 于 2026-11-19 官方停止送积分，2026-11-22 从网关移除。
- * - `trae` 于 2026-11-23 主动下线，把精力集中到 WorkBuddy
- *   （`/trae/v1/*` 与 `/qoder/v1/*` 一样返回 410，后端 `platformpolicy.PLATFORMS`
- *   只留 `workbuddy`）。
+ * - `trae` 于 2026-11-23 主动下线；2026-12-08 本地部署重新接回 aiwork-server
+ *   后重新启用（`platformpolicy.PLATFORMS` 同步放行）。
  * - `doubaowork`（豆包工作）引擎长期处于关闭态，从未进入枚举。
  * - 但 `Platform` **类型**仍保留这些历史值，是因为代码里还有 `platform === 'trae'`
  *   这类分支（统计口径、账号导入对话框、i18n 标签等）。把类型也删掉会引发一大片
@@ -46,8 +45,8 @@
  */
 export type Platform = 'qoder' | 'trae' | 'workbuddy' | 'doubaowork';
 
-// 顺序即 UI 显示顺序。2026-11-23 起只剩 WorkBuddy。
-export const PLATFORMS: readonly Platform[] = ['workbuddy'] as const;
+// 顺序即 UI 显示顺序。
+export const PLATFORMS: readonly Platform[] = ['workbuddy', 'trae'] as const;
 
 /** 与 `PlatformProvider`、axios 拦截器共用的存储键（沿用线上既有键，不迁移）。 */
 export const PLATFORM_STORAGE_KEY = 'qtg.platform';

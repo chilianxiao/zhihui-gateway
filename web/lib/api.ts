@@ -213,8 +213,9 @@ http.interceptors.response.use(
   },
 );
 
-const get = async <T>(url: string, params?: Record<string, unknown>, signal?: AbortSignal): Promise<T> =>
-  (await http.get<T>(url, {params, ...(signal ? {signal} : {})})).data;
+const get = async <T>(url: string, params?: Record<string, unknown>, signal?: AbortSignal,
+                      headers?: Record<string, string>): Promise<T> =>
+  (await http.get<T>(url, {params, ...(signal ? {signal} : {}), ...(headers ? {headers} : {})})).data;
 const post = async <T>(url: string, body?: unknown, scope?: AxiosRequestConfig): Promise<T> =>
   (await (scope ? http.post<T>(url, body, scope) : http.post<T>(url, body))).data;
 const patch = async <T>(url: string, body?: unknown): Promise<T> =>
@@ -552,6 +553,17 @@ export const modelApi = {
   /** 指定版本的模型目录；force=true 绕过 5 分钟缓存 */
   catalog: (realm: Realm = 'cn', force = false) =>
     get<ModelCatalog>('/api/model-catalog', {realm, force}),
+  /**
+   * 按**指定平台**取模型目录（不看全局平台切换器）。
+   *
+   * 密钥白名单是按密钥自己的平台收窄的：一把只允许 Trae 的密钥，候选必须是
+   * Trae 上游的模型，而不是全局切换器当前所在的 WorkBuddy 目录。请求头
+   * `X-QTG-Platform` 是后端的平台判据，且**显式请求头优先于全局 store**
+   * （见下方拦截器），所以这里必须传它，不能只传 query。
+   */
+  catalogForPlatform: (platform: Platform) =>
+    get<ModelCatalog>('/api/model-catalog', {platform},
+                      undefined, {'X-QTG-Platform': platform}),
 };
 
 /* ── 聊天测试台 ─────────────────────────────────────── */
@@ -606,9 +618,9 @@ export const keyApi = {
    * `checked: false` 表示拿不到模型清单（缓存未就绪），此时**不能**把空
    * `unknown` 当成「全部正确」展示。
    */
-  checkModels: (models: string[], realm: string) =>
+  checkModels: (models: string[], realm: string, platforms: string[] = []) =>
     post<{checked: boolean; unknown: string[]; reason?: string}>(
-      '/api/keys/check-models', {models, realm}),
+      '/api/keys/check-models', {models, realm, platforms}),
   /**
    * 把一把**刚创建**的密钥导出为客户端配置片段（cc-switch / ZCode）。
    *

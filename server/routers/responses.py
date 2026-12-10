@@ -1917,6 +1917,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     if upstream_error is not None:
         return upstream_error
     gateway._stamp_route(upstream, model, mapped or model)
+    # Trae Max Mode（2026-12-10）：与 gateway._chat 同一口径——Trae 平台的
+    # 请求在转发前注入 is_max_mode，客户端无需 `-max` 后缀（名单见 server/traemax.py）。
+    from .. import traemax
+    if str(upstream.get('name') or '') == 'trae':
+        traemax.inject(payload)
     url = f'{upstream["base_url"]}/v1/chat/completions'
     wire = await gateway._prepare_forward_async(key,payload, request=request)
     if isinstance(wire, JSONResponse):

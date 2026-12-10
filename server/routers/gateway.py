@@ -1199,7 +1199,10 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
                 total=max(0,pt)+max(0,ct)
                 keysvc.touch(key,ip,total,credit,ts=facts['ts'])
                 if total or credit:
-                    db.bump_usage(key['id'],model_clean,max(0,pt),max(0,ct),credit,realm=realm,cache=(cache_hit or 0,cache_miss or 0),ts=facts['ts'])
+                    # 平台必须与 `request_logs.platform` 同源：facts 里那一格已经
+                    # 按同一套兜底（`forced_platform` 或 workbuddy）定好了，直接复用
+                    # 它，不要再读一次 ContextVar —— 重放跑在别的线程里，那里是空的。
+                    db.bump_usage(key['id'],model_clean,max(0,pt),max(0,ct),credit,realm=realm,cache=(cache_hit or 0,cache_miss or 0),ts=facts['ts'],platform=facts.get('platform'))
         if state:
             state.recorded=True
             # 事务到这里已经提交：结算真的把预算行迁走了，收尾阶段不必再用一次
@@ -3246,6 +3249,11 @@ async def _chat(request: Request, upstream_path: str):
     actual_platform = metering.route_attribution(
         entry_platform=forced_platform.get(), requested_model=requested_model,
         resolved_model=mapped or requested_model, upstream=upstream)['actual_platform']
+    # Trae Max Mode（2026-12-10）：请求级 is_max_mode 注入（实测 1M 上下文可用）。
+    # 客户端无需 `-max` 后缀；名单见 server/traemax.py（逐个 probe=200 的模型）。
+    from .. import traemax
+    if actual_platform == 'trae':
+        traemax.inject(body)
     url = f'{upstream["base_url"]}{upstream_path}'
     wire = await _prepare_forward_async(key,body, request=request)
     if isinstance(wire, JSONResponse):

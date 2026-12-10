@@ -45,7 +45,7 @@ PLATFORM_SPEC: dict[str, PlatformSpec] = {
     # 这样存量密钥若还写着 'trae'，`normalize()` 仍能解析（否则整条鉴权链路 500），
     # 真正的请求由 keysvc.validate 显式拒绝，不依赖旧引擎或 secret 是否残留。
     'trae': PlatformSpec(
-        name='trae', enabled=False, default_grant=False,
+        name='trae', enabled=True, default_grant=False,
         adapter='trae', passthrough=True, realm_scoped=False, quota_4xx=True,
         auth_mode='callback', oauth_session=True, qr_self_driven=True, stats_scope=True,
         billing='none', display='Trae'),

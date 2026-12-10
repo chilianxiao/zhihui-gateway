@@ -907,15 +907,13 @@ async def compat_account_delete(request: Request, file: str) -> Dict[str, Any]:
     也就是说功能一直在，只是管理台告诉用户「没有」。这比不支持更糟 ——
     用户会跑去上游面板找一个不存在的按钮。
 
-    Trae / WorkBuddy 的上游确实没有删除端点（`trae-bff` 只提供 pool_set，
-    改的是「哪些 uid 参与轮询」，不是删账号文件），所以那两个平台仍如实说明，
-    但文案改成**说清它们各自能做到什么**，而不是笼统的「未提供」。
+    2026-12-08（本地补丁）：Trae 的 aiwork 引擎提供 account_delete，已补 Trae2Adapter.delete_accounts；WorkBuddy 上游仍没有删除端点，如实说明。
     """
     rt = _rt(request)
     platform, uid = _split_file(file)
     adapter = _adapter_for(rt, platform)
 
-    if platform == "doubaowork" and adapter is not None:
+    if platform in ("doubaowork", "trae") and adapter is not None:
         delete_many = getattr(adapter, "delete_accounts", None)
         if callable(delete_many):
             try:

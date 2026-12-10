@@ -418,7 +418,13 @@ class Trae2Adapter(BaseAdapter):
         return {"data": {"auth_disabled": False, "keys": self._api_keys()}}
 
     async def models(self) -> Dict[str, Any]:
-        """aiwork 的 `/v1/models` 要它自己的 API Key（不是 admin token）。"""
+        """aiwork 的 `/v1/models` 要它自己的 API Key（不是 admin token）。
+
+        补充：`/v1/models` 的 `context_length` 只是**默认档**（200K），真实上限在
+        管理命令 `api_models_list` 的 `context_length_max`（1M）。这里把两者合并：
+        长上下文开关已开的模型补 `context_windows: [max]` —— 目录侧 `_ctx_best`
+        会取最高档展示（与实测可用档一致）；开关未开的保持默认档，不夸大。
+        """
         token = ""
         try:
             token = Path(self.cfg.aiwork_api_key_file).read_text(encoding="utf-8").strip()
@@ -435,9 +441,43 @@ class Trae2Adapter(BaseAdapter):
             if resp.status_code != 200:
                 return {"data": []}
             body = resp.json()
-            return body if isinstance(body, dict) else {"data": []}
+            if not isinstance(body, dict):
+                return {"data": []}
+            await self._enrich_context_windows(body)
+            return body
         except Exception:  # noqa: BLE001
             return {"data": []}
+
+    async def _enrich_context_windows(self, body: Dict[str, Any]) -> None:
+        """给目录补真实上下文上限（见 models() 注释）。失败静默，退默认档。
+
+        2026-12-10：判定改用 `server/traemax.py` 的实测名单——Trae 对 18 个
+        模型接受请求级 `is_max_mode`（网关默认注入，见 traemax.inject），
+        裸名即可用 Max 档；名单外的模型保持默认档不夸大。
+        """
+        try:
+            from ... import traemax
+
+            meta = await self._cmd("api_models_list", required=False)
+            rows = meta.get("data", meta) if isinstance(meta, dict) else meta
+            if not isinstance(rows, list):
+                return
+            by_id = {str(m.get("id")): m for m in rows if isinstance(m, dict)}
+            by_id_lower = {k.lower(): v for k, v in by_id.items()}
+            for item in body.get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                mid = str(item.get("id") or "")
+                row = by_id.get(mid) or by_id_lower.get(mid.lower())
+                if not row:
+                    continue
+                mx = int(row.get("context_length_max") or 0)
+                ctx = int(row.get("context_length") or item.get("context_length") or 0)
+                if mx > ctx and traemax.supports(mid):
+                    item["context_windows"] = [mx]
+                    item["context_window_default"] = str(ctx)
+        except Exception:  # noqa: BLE001 - 补窗口是增强，失败不影响模型列表
+            return
 
     async def logs(self) -> Dict[str, Any]:
         out: List[Dict[str, Any]] = []
@@ -706,6 +746,36 @@ class Trae2Adapter(BaseAdapter):
             "accounts_import", {"content": jwt, "name": name}, required=False
         ) or {"ok": False}
 
+    async def delete_accounts(self, uids: List[str]) -> Dict[str, Any]:
+        """删除 Trae 账号（aiwork `account_delete`，逐号执行）。
+
+        2026-12-08 本地补丁：aiwork 提供 account_delete，管理端此前未接线。
+        返回与豆包 delete_accounts 同构的 `{'succeeded': [...], 'errors': [...]}`，
+        由 compat 删除端点统一汇报；单个号失败不影响其余号。
+        """
+        if not isinstance(uids, (list, tuple)) or not uids:
+            raise ValueError('缺少要删除的账号 id')
+        succeeded: List[str] = []
+        errors: List[Dict[str, str]] = []
+        for raw in uids:
+            uid = str(raw or '').strip()
+            if not uid:
+                continue
+            try:
+                out = await self._cmd('account_delete', {'user_id': uid},
+                                      required=False, retry=False)
+            except Exception as exc:  # noqa: BLE001 - 上游失败如实报
+                errors.append({'id': uid, 'message': str(exc)[:160]})
+                continue
+            if isinstance(out, dict) and out.get('ok'):
+                succeeded.append(uid)
+            else:
+                message = ''
+                if isinstance(out, dict):
+                    message = str(out.get('error') or out.get('message') or '')
+                errors.append({'id': uid, 'message': message or '上游未确认删除结果'})
+        return {'succeeded': succeeded, 'errors': errors}
+
     async def save_keys(self, keys: List[Dict[str, Any]], auth_disabled: Optional[bool] = None) -> Dict[str, Any]:
         return {"ok": False, "error": "aiwork 的 API Key 请在它自己的设置页维护"}
 
@@ -725,7 +795,21 @@ class Trae2Adapter(BaseAdapter):
         out = await self._json("POST", "/api/cmd/oauth_login", json_body=body, retry=False, auth=False)
         if not isinstance(out, dict) or out.get('ok') is not True or not isinstance(out.get('data'), dict):
             raise UpstreamError('Trae account insertion was not confirmed')
-        return out['data']
+        data = out['data']
+        # 2026-12-08（本地补丁）：新账号入库后立即回填积分与令牌元数据，
+        # 否则管理端列表会一直显示「未知有效期 / 零积分」，直到人工点刷新。
+        # best-effort：回填失败不影响入库结果本身。
+        uid = str(data.get('user_id') or '').strip()
+        if uid:
+            for _cmd_name, _cmd_body in (
+                ('fetch_remaining_credits', {'user_id': uid}),
+                ('refresh_jwt', {'user_id': uid, 'force': True}),
+            ):
+                try:
+                    await self._cmd(_cmd_name, _cmd_body, required=False, retry=False)
+                except Exception:  # noqa: BLE001 - 回填失败不影响入库结果
+                    pass
+        return data
 
     # ---- 健康 ----
     async def health(self) -> Dict[str, Any]:

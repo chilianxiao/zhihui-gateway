@@ -87,7 +87,8 @@ def anthropic_base_url(openai_base_url: str) -> str:
     return base + '/'
 
 
-def _pick_models(models: list[str] | None, realm: str, fallback: str | None) -> list[str]:
+def _pick_models(models: list[str] | None, realm: str, fallback: str | None,
+                 *, bare: bool = False) -> list[str]:
     """规范化模型清单；空清单时至少给一个默认模型（否则配置不可用）。
 
     这里是**最后一道**兜底：正常路径上，调用方（`routers/keys.py` 的
@@ -95,11 +96,13 @@ def _pick_models(models: list[str] | None, realm: str, fallback: str | None) -> 
     真落到这句错误，说明调用方既没拿到清单、也没给默认模型——文案仍要可照做，
     不要只丢一句"清单为空"让人去猜。
     """
-    out = [gateway_model_id(m, realm) for m in (models or []) if str(m or '').strip()]
+    out = [(str(m).strip() if bare else gateway_model_id(m, realm))
+           for m in (models or []) if str(m or '').strip()]
     if not out:
         if not fallback:
             raise ValueError('没有可用的模型：请为该密钥填写模型白名单后重试')
-        out = [gateway_model_id(fallback, realm)]
+        out = [str(fallback).strip() if bare
+               else gateway_model_id(fallback, realm)]
     # 去重但保留顺序（上游清单本身有先后含义，客户端按 modelOrder 展示）
     seen: set[str] = set()
     return [m for m in out if not (m in seen or seen.add(m))]
@@ -117,7 +120,8 @@ def first_model(models: list[str] | None, realm: str,
 
 def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
                 models: list[str] | None = None, realm: str = 'cn',
-                default_model: str | None = None) -> dict:
+                default_model: str | None = None,
+                bare: bool = False) -> dict:
     """生成 cc-switch 的 `providers.settings_config`（字典，调用方再 json.dumps）。
 
     结构取自 cc-switch 库中真实数据（2026-09-24 实测）：
@@ -134,7 +138,7 @@ def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
     if not str(name or '').strip():
         raise ValueError('供应商名不能为空')
 
-    picked = _pick_models(models, realm, default_model)
+    picked = _pick_models(models, realm, default_model, bare=bare)
     chosen = picked[0]
 
     if app == 'claude':
@@ -173,7 +177,8 @@ def to_ccswitch(*, token: str, base_url: str, app: str, name: str,
 def to_zcode(*, token: str, base_url: str, name: str, provider_id: str,
              models: list[str] | None = None, realm: str = 'cn',
              default_model: str | None = None,
-             context_windows: dict[str, int] | None = None) -> dict:
+             context_windows: dict[str, int] | None = None,
+             bare: bool = False) -> dict:
     """生成 ZCode 的供应商配置片段（可直接并入 provider_config.json）。
 
     返回**片段**而非整份文件：整份文件里还有用户自己的其它供应商与顺序，
@@ -187,7 +192,7 @@ def to_zcode(*, token: str, base_url: str, name: str, provider_id: str,
     if not str(name or '').strip():
         raise ValueError('供应商名不能为空')
 
-    picked = _pick_models(models, realm, default_model)
+    picked = _pick_models(models, realm, default_model, bare=bare)
     ctx = context_windows or {}
     rules = []
     for model_id in picked:

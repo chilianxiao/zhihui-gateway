@@ -21,6 +21,13 @@
 
 <br /><br />
 
+> **这是衍生副本，不是上游主仓库。**
+> 基于 [daniei-chen/zhihui-gateway](https://github.com/daniei-chen/zhihui-gateway) 的 `v1.6.33`，
+> 额外包含面向 Trae 平台的模型清单补丁。上游更新请从原仓库获取，
+> 差异清单见 [本仓库与上游的差异](#本仓库与上游的差异)。
+
+
+
 [更新日志](CHANGELOG.md) · [工作台](#看得清也用得顺) · [接入](#统一入口各有其路) · [能力边界](#把支持与不支持都讲清楚) · [开发与部署](#开发与部署)
 
 </div>
@@ -148,8 +155,18 @@ curl https://你的域名/v1/chat/completions \
 **Python 3.12 · Node.js 22+ · Next.js 16 · React 19**
 
 ```bash
-git clone https://github.com/daniei-chen/zhihui-gateway.git
+# 本仓库（含 Trae 平台补丁）
+git clone https://github.com/chilianxiao/zhihui-gateway.git
 cd zhihui-gateway
+```
+
+需要跟随上游更新时，把原仓库加为 `upstream` 远端：
+
+```bash
+git remote add upstream https://github.com/daniei-chen/zhihui-gateway.git
+git fetch upstream --tags
+git log --oneline upstream/main -5      # 先看上游改了什么
+git merge upstream/main                 # 合并前请先确认与本地补丁无冲突
 ```
 
 | 你的目标 | 从这里开始 |
@@ -169,6 +186,36 @@ cd zhihui-gateway
 **不要把 GitHub 自动源码包当作生产安装包。** 现有受控实例仅使用受信发布器，不直接覆盖运行目录，不执行 `git pull && restart`，也不为回退代码恢复旧业务数据库。公开 tag 的提交记录与现网签名清单分别留证，不互相冒充。
 
 <br />
+
+## 本仓库与上游的差异
+
+基线：上游 [daniei-chen/zhihui-gateway](https://github.com/daniei-chen/zhihui-gateway)
+`v1.6.33`（commit `875c1fc`）。本仓库在其上追加两个提交。
+
+### 功能补丁：密钥模型清单按平台取
+
+密钥弹窗的「从清单选择」与失焦校验此前固定只请求 WorkBuddy 的 `cn`/`global`
+模型目录，不看密钥勾选的平台——只勾 Trae 的密钥，候选里仍是 WorkBuddy 模型，
+Trae 上游的模型一个都进不来，`check-models` 也会误报「找不到」。改动 5 个前端文件：
+
+| 文件 | 改动 |
+| :--- | :--- |
+| `web/components/common/keys/ModelWhitelistInput.tsx` | 新增 `platforms` 参数：只勾 Trae 拉 Trae 清单，只勾 WorkBuddy 拉国内版/国际版两组，都勾则三组并列 |
+| `web/lib/api.ts` | `catalogForPlatform()` 显式带 `X-QTG-Platform` 请求头，不受全局切换器影响 |
+| `web/app/(main)/keys/page.tsx` | 把 `form.platforms` 传给选择器与失焦校验 |
+| `web/lib/platform-store.ts` | 重放 Trae 平台项 |
+| `web/components/common/layout/PlatformToggle.tsx` | 重放 Trae 平台项 |
+
+### 构建配置调整：移除上游 CI workflow
+
+`.github/workflows/` 下 4 个文件（`desktop-release` / `promote-images` /
+`quality` / `release`）已移除——它们是上游自动发版到 `ghcr.io` 的 CI 配置，
+本副本作为补丁存档不需要。原始内容见上游对应 tag。
+
+### 未改动的部分
+
+网关服务（`server/`）、数据面、账号池、部署脚本与上游完全一致。本节补丁只影响
+前端模型清单的取数口径，不涉及请求转发、鉴权或配额逻辑。
 
 ## 致谢与许可
 

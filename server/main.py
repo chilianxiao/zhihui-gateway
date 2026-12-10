@@ -211,6 +211,16 @@ async def lifespan(app: FastAPI):
         app.state.rt = _qtg_rt
         if _qtg_rt is not None:
             logger.info('qoder/trae control plane merged in (qtgcore started)')
+        # Trae 的令牌续期由 aiwork 自己的调度任务做（每天 05:30），结果只写在上游的
+        # `scheduler_status` 里 —— 面板上因此回答不了「自动续期到底在不在跑」。
+        # 这里把那个状态转成「任务日志」，用户能直接看到最近一次跑的结果。
+        # 只读状态、不触发续期：续期行为与 aiwork 的排程一字不动。
+        if config.BACKGROUND_JOBS and _qtg_rt is not None:
+            try:
+                from .services import traerefresh
+                traerefresh.start_scheduler(_qtg_rt)
+            except Exception:
+                logger.exception('Trae 续期状态巡检启动失败（不影响续期本身）')
 
         # 身份签名密钥的启动自检。
         #
@@ -358,6 +368,12 @@ async def lifespan(app: FastAPI):
                 pass
             except Exception:
                 logger.exception('qtgcore 签到调度关闭异常')
+        # 与上面同一顺序要求：先停巡检，再关 runtime（巡检要读 rt.trae 的 HTTP 客户端）。
+        try:
+            from .services import traerefresh as _tr
+            await _tr.stop_scheduler()
+        except Exception:
+            logger.exception('Trae 续期状态巡检关闭异常')
         # A managed launcher/pre-stop controller marks drain BEFORE uvicorn
         # starts shutdown. Lifespan shutdown is only the final cleanup stage.
         _drain = await drain.wait_until_drained(config.DRAIN_TIMEOUT_SEC)

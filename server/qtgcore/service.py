@@ -273,7 +273,19 @@ def map_trae_account(raw: Dict[str, Any]) -> Account:
         remain = _f(raw.get("general_credits"))
     total = _f(raw.get("total_credits")) or remain
     cooldown_until = raw.get("cooldown_until")
-    expires_at = raw.get("credits_expire_at")
+    # 「Token 有效期」这一列问的是**令牌什么时候失效**，所以取 `jwt_exp_timestamp`。
+    #
+    # 原先取的是 `credits_expire_at`（积分到期）。两者完全是两回事：实测三个号
+    # 积分到期是 12-31 / 12-21 / 12-31，而 JWT 到期统一在 12-24。于是出现一个
+    # 看起来像故障、其实只是显示错位的现象 ——
+    #   点「一键刷新令牌」→ 适配器真的刷新并落库（aiwork 的 auth_saved_at 与
+    #   jwt_exp_timestamp 都会推进）→ 但这一列纹丝不动（21.0/10.5/21.0 天）。
+    # 用户只能判断成「按钮坏了」。
+    #
+    # `jwt_exp_timestamp` 缺失时退回 `credits_expire_at`：老版本 aiwork 不返回
+    # 这个字段，那时至少还能给一个非空值，而不是把整列显示成「未知」。
+    token_expires_at = raw.get("jwt_exp_timestamp")
+    expires_at = token_expires_at or raw.get("credits_expire_at")
     dleft = _days_left(expires_at)
     enabled = not bool(raw.get("disabled"))
     cooling = bool(cooldown_until) and str(cooldown_until) not in ("", "None")

@@ -238,6 +238,28 @@ def drain_status(user: dict = Depends(security.require_panel_reader)) -> dict:
     return drain.snapshot()
 
 
+@router.get('/trae-renewal')
+async def trae_renewal(request: Request,
+                       user: dict = Depends(security.require_panel_reader)) -> dict:
+    """Trae 令牌自动续期的调度状态（只读）。
+
+    **续期不在本进程做**：它由 aiwork（Rust 引擎，127.0.0.1:8080）的调度任务
+    `trae-jwt-renew` 每天 05:30 执行，带 48 小时惰性门（JWT 剩余 ≤48h 才真正
+    刷新，避免频繁轮换把官方 TRAE IDE 踢下线）。本端点只把那份状态读出来。
+
+    为什么值得单开一个端点：面板原本完全看不到它跑没跑。用户点「一键刷新令牌」
+    看到有效期不动，只能判断成「按钮坏了」，而真实原因可能是「还没到续期窗口」。
+    `ok=false` 表示「读不到状态」（控制面未启动 / 上游没回），与「跑了但跳过」
+    严格区分——把读不到显示成正常，正是这类问题反复发生的原因。
+    """
+    from ..services import traerefresh
+    rt = getattr(request.app.state, 'rt', None)
+    if rt is None:
+        return {'ok': False, 'platform': 'trae', 'task': traerefresh.TASK_KEY,
+                'reason': '控制面未启动（qtgcore 未加载）'}
+    return await traerefresh.status(rt)
+
+
 @router.post('/drain')
 def change_drain(body: DrainIn,
                  user: dict = Depends(security.require_session_admin)) -> dict:

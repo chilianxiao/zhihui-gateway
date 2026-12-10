@@ -561,8 +561,12 @@ class PlatformAuthAdapterTest(unittest.IsolatedAsyncioTestCase):
         adapter._json.reset_mock()
         adapter._json.return_value = {'ok': True, 'data': {'user_id': 'fixture'}}
         self.assertEqual(await adapter.oauth_finish('synthetic-callback'), {'user_id': 'fixture'})
-        adapter._json.assert_awaited_once_with('POST', '/api/cmd/oauth_login',
-            json_body={'callback_url': 'synthetic-callback'}, retry=False, auth=False)
+        # 2026-12-08（本地补丁）：入库后会 best-effort 回填积分与令牌元数据，
+        # 因此由「唯一调用」改为「首个调用仍是 oauth_login + 共 3 次」。
+        _calls = adapter._json.await_args_list
+        self.assertEqual(_calls[0], mock.call('POST', '/api/cmd/oauth_login',
+            json_body={'callback_url': 'synthetic-callback'}, retry=False, auth=False))
+        self.assertEqual(len(_calls), 3)
         from server.qtgcore.errors import UpstreamError
         adapter._json.return_value = {'ok': False, 'data': {'user_id': 'fixture'}}
         with self.assertRaises(UpstreamError):

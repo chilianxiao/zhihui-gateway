@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import time
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -120,6 +121,51 @@ class KeyPatch(KeyLimitsModel):
 class WhitelistCheckIn(BaseModel):
     models: list[str] = Field(default_factory=list)
     realm: str = Field(default='', max_length=16)
+    # 可选：这把密钥允许的平台。带 `trae` 时把 Trae 上游的模型也算作「已知」，
+    # 否则 Trae 专有模型（Doubao / Qwen / glm-5.3-flashx 等）会被误报成拼错。
+    platforms: list[str] = Field(default_factory=list)
+
+
+# Trae 上游清单的短缓存。校验挂在输入框失焦上，不能每次失焦都打一次上游；
+# 但 Trae 的清单在 manager 侧没有现成的本地缓存（/api/model-catalog 走 qtg
+# 兼容层），所以这里自己缓存 2 分钟。aiwork 在本机回环，取一次是毫秒级。
+_PLATFORM_IDS_TTL = 120
+_platform_ids_cache: dict[str, tuple[float, set[str]]] = {}
+
+
+def _platform_known_ids(platform: str) -> set[str] | None:
+    """取某平台上游的模型 id（带 2 分钟缓存）。拿不到返回上次成功的或 None。
+
+    同步实现：`check_models` 是同步端点，FastAPI 会把它放进线程池执行，
+    不会阻塞事件循环；Trae 上游在本机回环，超时压到 5 秒。
+    """
+    now = time.time()
+    cached = _platform_ids_cache.get(platform)
+    if cached and now - cached[0] < _PLATFORM_IDS_TTL:
+        return cached[1]
+    try:
+        import httpx
+
+        from . import gateway
+        upstream = gateway._threeway_upstream(platform)
+        if not upstream:
+            return cached[1] if cached else None
+        with httpx.Client(timeout=5.0) as client:
+            resp = client.get(
+                f"{upstream['base_url']}/v1/models",
+                headers={'Authorization': f"Bearer {upstream['api_key']}"})
+        if resp.status_code != 200:
+            return cached[1] if cached else None
+        data = resp.json()
+        items = data.get('data') if isinstance(data, dict) else None
+        ids = {str(i['id']) for i in (items or [])
+               if isinstance(i, dict) and i.get('id')}
+    except Exception:  # noqa: BLE001 - 校验失败可接受，不能连坐输入框
+        return cached[1] if cached else None
+    if not ids:
+        return cached[1] if cached else None
+    _platform_ids_cache[platform] = (now, ids)
+    return ids
 
 
 @router.post('/check-models')
@@ -138,12 +184,33 @@ def check_models(body: WhitelistCheckIn,
         的清单是分开取的，拿国内版清单去判 `global:xxx` 必然判成"找不到"——那是
         假警报，用户会去改一个本来正确的名字（比不提示更糟）。
 
-    校验刻意**只读缓存、不发网络**：它挂在输入框失焦上，不该让一次上游慢响应把
-    交互拖住；而且校验失败是可接受的（下次再看），打上游失败反而更糟。
+    WorkBuddy 的清单**只读缓存、不发网络**（挂在失焦上，不该拖住交互）。
+    Trae 的清单 manager 侧没有现成缓存，这里做了 2 分钟短缓存后再打本机回环
+    上游；失败就用上次成功的那份，仍失败则不判（`checked: false`）。
+
+    **平台口径**：Trae 上游的模型名与 WorkBuddy 的 cn/global 目录是两套清单。
+    只勾 Trae 的密钥只判 Trae 清单；同时勾了 WorkBuddy 与 Trae 的，任一清单里
+    有这个名字就算已知（只减假警报，不改变 WorkBuddy 原来的判定）。
     """
     names = [str(x).strip() for x in body.models if str(x).strip()]
     if not names:
         return {'checked': True, 'unknown': []}
+
+    platforms = {str(p).strip().lower() for p in body.platforms if str(p).strip()}
+
+    # 只带 Trae：判据只有 Trae 上游清单，不该拿 WorkBuddy 目录去判（必是假警报）。
+    if 'trae' in platforms and 'workbuddy' not in platforms:
+        known_trae = _platform_known_ids('trae')
+        if known_trae is None:
+            return {'checked': False, 'unknown': [],
+                    'reason': '暂时读不到 Trae 模型清单，稍后再试'}
+        aliases = {keysvc._strip_realm_prefix(str(a)).strip()
+                   for a in modelmap.aliases(db.get_setting('model_map', {}) or {})}
+        known_norm = {keysvc._strip_realm_prefix(x).strip() for x in known_trae}
+        unknown = [n for n in names
+                   if n not in aliases
+                   and keysvc._strip_realm_prefix(n).strip() not in known_norm]
+        return {'checked': True, 'unknown': unknown}
 
     # 两个版本的清单**分别取、分别判**（见 docstring 里的假警报说明）
     known_by_realm: dict[str, set[str] | None] = {
@@ -156,6 +223,13 @@ def check_models(body: WhitelistCheckIn,
     # 只认真实别名：兜底那条（`*`）不是模型名，不该被当成"用户写的白名单项是对的"。
     aliases = modelmap.aliases(db.get_setting('model_map', {}) or {})
     unknown = keysvc.unknown_whitelist_entries(names, known_by_realm, aliases)
+    # 同时勾了 Trae：Trae 上游有的名字也算已知（只减误报，不放宽 WorkBuddy 判定）。
+    if 'trae' in platforms:
+        known_trae = _platform_known_ids('trae')
+        if known_trae is not None:
+            known_norm = {keysvc._strip_realm_prefix(x).strip() for x in known_trae}
+            unknown = [n for n in unknown
+                       if keysvc._strip_realm_prefix(n).strip() not in known_norm]
     return {'checked': True, 'unknown': unknown}
 
 
@@ -335,6 +409,114 @@ def _export_models(body: ExportIn, realm: str) -> list[str]:
                         detail=_empty_models_detail(realm, result))
 
 
+# ── Trae 真实上下文窗口（导出配置用） ──────────────────────────────────────
+#
+# 导出配置原先不写 contextWindow，客户端按自己的默认值（通常 200K 甚至更小）
+# 提前压缩——Trae 上游明明支持 1M（api_models_list 的 context_length_max），
+# 能力存在但客户端不知道。这里按 aiwork 的模型清单导出**真实上限**：
+#   · 长上下文开关已开的模型 → context_length_max（1M），裸名直接可用；
+#   · 没开开关的 → 只给默认档 context_length，不夸大（避免声明 1M 却发不出）。
+#
+# 开关开启由运维侧统一做（见 trae_long_context_set 批量开启记录），导出只读。
+_AIWORK_TTL = 300
+_aiwork_cache: dict[str, tuple[float, dict]] = {}
+
+
+def _aiwork_call(cmd: str, body: dict | None = None) -> dict:
+    """调 aiwork 管理命令（登录态复用 5 分钟缓存）。失败返回 {}。"""
+    now = time.time()
+    cached = _aiwork_cache.get('session')
+    if cached and now - cached[0] < _AIWORK_TTL:
+        sess = cached[1]
+    else:
+        try:
+            import httpx
+
+            T = (config.DATA_DIR.parent / 'engine' / 'secrets'
+                 / 'aiwork_admin_token')
+            token = T.read_text(encoding='utf-8').strip()
+            with httpx.Client(timeout=8.0) as client:
+                resp = client.post('http://127.0.0.1:8080/api/login',
+                                  json={'token': token})
+                cookie = resp.headers.get('set-cookie', '')
+                sess = cookie.split(';')[0] if cookie else ''
+            if sess:
+                _aiwork_cache['session'] = (now, sess)
+        except Exception:  # noqa: BLE001
+            return {}
+    try:
+        import httpx
+
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.post(f'http://127.0.0.1:8080/api/cmd/{cmd}',
+                             headers={'Cookie': sess} if sess else {},
+                             json=body or {})
+        data = resp.json()
+        return data if isinstance(data, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _aiwork_models() -> dict:
+    """aiwork 的模型清单（带 context_length_max）。失败返回 {}。"""
+    now = time.time()
+    cached = _aiwork_cache.get('models')
+    if cached and now - cached[0] < _AIWORK_TTL:
+        return cached[1]
+    data = _aiwork_call('api_models_list')
+    rows = data.get('data', data) if isinstance(data, dict) else data
+    if not isinstance(rows, list):
+        return {}
+    out = {}
+    for m in rows:
+        if isinstance(m, dict) and m.get('id'):
+            out[str(m['id'])] = {
+                'ctx': m.get('context_length'),
+                'max': m.get('context_length_max'),
+            }
+    _aiwork_cache['models'] = (now, out)
+    return out
+
+
+def _aiwork_long_context_enabled() -> set[str]:
+    """长上下文开关已开的模型集合（trae_long_context_list）。"""
+    data = _aiwork_call('trae_long_context_list')
+    rows = data.get('data', data) if isinstance(data, dict) else data
+    if not isinstance(rows, dict):
+        return set()
+    return {str(x) for x in (rows.get('enabled') or []) if x}
+
+
+def _trae_context_windows(models: list[str]) -> dict[str, int]:
+    """Trae 密钥导出用的真实窗口表：{模型名: contextWindow}。
+
+    2026-12-10：判定改用 `server/traemax.py` 的实测名单（18 个模型接受请求级
+    `is_max_mode`，网关默认注入，裸名即可用 Max 档）；名单外的模型退回默认档，
+    防止「声明 1M、实际发不出」。
+    """
+    from .. import traemax
+
+    catalog: dict = {}
+    try:
+        catalog = _aiwork_models()
+    except Exception:  # noqa: BLE001 - 拿不到就退化为不写窗口
+        return {}
+    by_lower = {k.lower(): v for k, v in catalog.items()}
+    windows: dict[str, int] = {}
+    for m in models:
+        info = catalog.get(m) or by_lower.get(str(m).lower())
+        if not info:
+            continue
+        ctx = info.get('ctx') or info.get('max')
+        if not ctx:
+            continue
+        if traemax.supports(m) and (info.get('max') or 0) > (info.get('ctx') or 0):
+            windows[m] = int(info['max'])
+        else:
+            windows[m] = int(ctx)
+    return windows
+
+
 def _normalise_client(raw: str) -> str:
     client = str(raw or '').strip().lower()
     if client not in keyexport.CLIENTS:
@@ -366,34 +548,61 @@ def _config_context(body: ExportIn, request: Request) -> dict:
     realm = str((resolved or {}).get('realm') or '').strip() or 'cn'
     if realm not in ('cn', 'global'):
         realm = 'cn'
+    # 2026-12-08（本地补丁）：供应商命名按密钥平台取品牌，不再一律 WorkBuddy。
+    # 只含 trae 的密钥 -> Trae；其余（含双平台/未知）-> WorkBuddy。
+    _platforms = [str(x) for x in ((resolved or {}).get('platforms') or [])
+                  if isinstance(x, str)]
+    platform = 'trae' if _platforms == ['trae'] else 'workbuddy'
+    brand = 'Trae' if platform == 'trae' else 'WorkBuddy'
+    _raw_name = str(((resolved or {}).get('name') or 'key')).strip() or 'key'
+    _default_name = (brand if _raw_name.lower() in (platform, brand.lower())
+                     else f"{brand} {_raw_name}")
+    # 2026-12-08（本地补丁）：Trae 密钥的配置必须走平台前缀与裸模型名：
+    #   · baseUrl 用 .../trae/v1 —— 走 /v1 会按 workbuddy 路由，被密钥平台校验拒绝；
+    #   · 模型去掉 cn: 前缀 —— Trae 上游只认裸名（实测 cn:xxx 返回 400）。
+    _base = keyexport.gateway_base_url(_derive_base_url(request, body.base_url))
+    _models = _export_models(body, realm)
+    _default = body.default_model.strip() or None
+    _windows = _trae_context_windows(_models) if platform == 'trae' else {}
+    if platform == 'trae':
+        if _base.endswith('/v1'):
+            _base = _base[:-3] + '/trae/v1'
+        def _bare(m):
+            return m[3:] if isinstance(m, str) and m.startswith('cn:') else m
+        _models = [_bare(m) for m in _models]
+        _default = _bare(_default) if _default else _default
     return {
         'resolved': resolved,
         'realm': realm,
         # 这里给的是 **OpenAI 口径**（带 /v1）。claude 要的根地址由
         # keyexport.anthropic_base_url 在生成时去掉，别在这里分流。
-        'base_url': keyexport.gateway_base_url(_derive_base_url(request, body.base_url)),
-        'name': body.provider_name.strip()
-                or f"WorkBuddy {((resolved or {}).get('name') or 'key')}",
-        'models': _export_models(body, realm),
-        'default_model': body.default_model.strip() or None,
+        'base_url': _base,
+        'name': body.provider_name.strip() or _default_name,
+        'models': _models,
+        'default_model': _default,
         'prefix': str((resolved or {}).get('prefix') or 'manual'),
+        'platform': platform,
+        # Trae 密钥的真实上下文窗口（裸名即可用 max 档，无需客户端加 -max）
+        'windows': _windows,
     }
 
 
 def _client_settings(*, client: str, app: str, token: str, ctx: dict,
                      provider_id: str) -> dict:
     """产出该客户端的配置（cc-switch 的 settings_config / ZCode 的片段）。"""
+    _bare = ctx.get('platform') == 'trae'
     if client == 'ccswitch':
         return keyexport.to_ccswitch(
             token=token, base_url=ctx['base_url'], app=app, name=ctx['name'],
             models=ctx['models'], realm=ctx['realm'],
-            default_model=ctx['default_model'])
+            default_model=ctx['default_model'], bare=_bare)
     return keyexport.to_zcode(
         token=token, base_url=ctx['base_url'], name=ctx['name'],
         # 用密钥前缀做 providerId：同一把密钥重复导入时能对上同一个供应商
         # （upsert 而非追加），前缀本身就是公开信息。
         provider_id=provider_id, models=ctx['models'], realm=ctx['realm'],
-        default_model=ctx['default_model'])
+        default_model=ctx['default_model'], bare=_bare,
+        context_windows=ctx.get('windows'))
 
 
 @router.post('/export')
@@ -414,7 +623,7 @@ def export_key(body: ExportIn, request: Request,
     client = _normalise_client(body.client)
     app = _normalise_app(client, body.app)
     ctx = _config_context(body, request)
-    provider_id = f"workbuddy-{ctx['prefix']}"
+    provider_id = f"{ctx['platform']}-{ctx['prefix']}"
 
     try:
         settings = _client_settings(client=client, app=app, token=body.token,
@@ -552,7 +761,7 @@ def import_local(body: ImportIn, request: Request,
     client = _normalise_client(body.client)
     app = _normalise_app(client, body.app)
     ctx = _config_context(body, request)
-    provider_id = (f"workbuddy-{ctx['prefix']}" if client == 'zcode'
+    provider_id = (f"{ctx['platform']}-{ctx['prefix']}" if client == 'zcode'
                    else keyimport.ccswitch_provider_id(ctx['prefix'], app))
 
     try:

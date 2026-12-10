@@ -296,12 +296,18 @@ CREATE TABLE IF NOT EXISTS usage_daily (
   credit            REAL    NOT NULL DEFAULT 0,
   -- 版本（cn / global）；NULL 归 cn。主键含它，使两个版本的同名模型分开累计。
   realm             TEXT    NOT NULL DEFAULT 'cn',
-  PRIMARY KEY (day, key_id, model, realm)
+  -- 平台（workbuddy / trae / …）。**必须进主键**：同一个模型名可以在两个
+  -- 平台上都存在（`deepseek-v4.1-flash` 就是），不让它进主键时两边的量会
+  -- 合并成一行，界面上的「今日 Token」按平台一看就是同一个数（实测线上
+  -- WorkBuddy 与 Trae 各显示 60.03M，而 Trae 那 60M 全是 Trae 密钥的流量）。
+  -- 空串 = 该列上线前的历史行，读的时候按 workbuddy 归类（见 platform_of_row）。
+  platform          TEXT    NOT NULL DEFAULT '',
+  PRIMARY KEY (day, key_id, model, realm, platform)
 );
 
--- 主键是 (day, key_id, model, realm)：`WHERE key_id = ? AND day >= ?` 只能走
--- day 的范围扫描，再逐行过滤 key_id —— `/v1/usage` 与按密钥的用量统计因此
--- 会扫过全站所有密钥的当日行。这条索引把「某个密钥最近 N 天」变成范围读。
+-- 主键是 (day, key_id, model, realm, platform)：`WHERE key_id = ? AND day >= ?`
+-- 只能走 day 的范围扫描，再逐行过滤 key_id —— `/v1/usage` 与按密钥的用量统计
+-- 因此会扫过全站所有密钥的当日行。这条索引把「某个密钥最近 N 天」变成范围读。
 CREATE INDEX IF NOT EXISTS idx_usage_daily_key_day ON usage_daily(key_id, day);
 
 -- 按小时的用量累计：给「今日」趋势图用（粒度随范围走，见 stats 页）。
@@ -319,7 +325,9 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
   completion_tokens INTEGER NOT NULL DEFAULT 0,
   credit            REAL    NOT NULL DEFAULT 0,
   realm             TEXT    NOT NULL DEFAULT 'cn',
-  PRIMARY KEY (day, hour, key_id, model, realm)
+  -- 平台维度，与 usage_daily 同义同口径（见那边的注释）。
+  platform          TEXT    NOT NULL DEFAULT '',
+  PRIMARY KEY (day, hour, key_id, model, realm, platform)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_hourly_day ON usage_hourly(day);
 
@@ -875,6 +883,15 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'effort', 'TEXT'),
     ('request_logs', 'channel', 'TEXT'),
     ('request_logs', 'session_key', 'TEXT'),
+    # 用量聚合的平台维度。**光加列不够**：写入侧用的是五列 UPSERT，旧库主键
+    # 仍是四列，会抛 `ON CONFLICT clause does not match any PRIMARY KEY`，
+    # 而这个异常在网关里被兜住只记 warning —— 表现为统计静默冻结（与
+    # issue #9 同一个形态）。主键迁移由 `_rebuild_usage_platform_pk` 完成。
+    # 默认空串而非 'workbuddy'：历史行本来就不带平台信息，写死成 workbuddy
+    # 等于断言「这些量都是 WorkBuddy 的」，而 Trae 密钥的流量也在里面。
+    # 空串表示「未知/历史」，读取侧按 workbuddy 归类（与 e2e 前的行为一致）。
+    ('usage_daily', 'platform', "TEXT NOT NULL DEFAULT ''"),
+    ('usage_hourly', 'platform', "TEXT NOT NULL DEFAULT ''"),
 )
 
 
@@ -892,6 +909,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             # 并发启动时可能已被另一进程加过，忽略即可
             pass
     _rebuild_usage_daily_pk(conn)
+    _rebuild_usage_platform_pk(conn)
     from .ledger import units
     for table, old, new in (('api_keys','used_credit','used_credit_units'),
                             ('usage_daily','credit','credit_units'),
@@ -1008,6 +1026,116 @@ def _rebuild_usage_daily_pk(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _rebuild_usage_platform_pk(conn: sqlite3.Connection) -> bool:
+    """把 usage_daily / usage_hourly 的主键扩到含 `platform`。返回是否迁移了。
+
+    与 `_rebuild_usage_daily_pk` 同一个道理、同一批踩过的坑（SQLite 不能改主键、
+    DDL 不回滚、写入侧 UPSERT 撞不上主键就静默抛异常），所以这里照抄那套结构：
+    先清残骸 → 建新表 → 搬数据 → 删旧表 → 改名 → 补索引，每一步都在同一事务里。
+
+    **与 realm 那次的关键区别：历史行没有平台证据**。realm 能从模型名前缀推
+    （`cn:` / `global:`），平台不能——`usage_daily` 里 `key_id=7` 的
+    `deepseek-v4.1-flash` 到底是 Trae 还是 WorkBuddy，表里没有任何线索。两种做法：
+
+      · 猜一个（比如全塞 `workbuddy`）→ 断言「这些量都是 WorkBuddy 的」，
+        而 Trae 密钥的流量确实在里面，等于把缺陷固化成数据；
+      · 留空串 → 读取侧把空串按 workbuddy 归类，界面行为与迁移前一致，
+        且**可被 `backfill_usage_platform_from_logs()` 精确修正**。
+
+    取后者：空串是「不知道」，不是「是 workbuddy」。之后用请求日志（那份有
+    `platform` 列）把能查实的行补上平台，查不实的继续留空、按 workbuddy 展示。
+
+    request_logs 的保留期是 90 天，所以这个回填只覆盖最近 90 天——更早的行
+    永远留空串。这是如实的「证据不足」，不是漏做。
+    """
+    changed = False
+    for table, extra_cols, pk_cols in (
+        ('usage_daily', ('cache_hit_tokens', 'cache_miss_tokens'),
+         ('day', 'key_id', 'model', 'realm', 'platform')),
+        ('usage_hourly', (), ('day', 'hour', 'key_id', 'model', 'realm', 'platform')),
+    ):
+        changed = _rebuild_one_usage_pk(conn, table, extra_cols, pk_cols) or changed
+    return changed
+
+
+def _rebuild_one_usage_pk(conn: sqlite3.Connection, table: str,
+                          extra_cols: tuple[str, ...],
+                          pk_cols: tuple[str, ...]) -> bool:
+    """单表的主键重建（细节见 `_rebuild_usage_platform_pk`）。"""
+    try:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    if not row or not row[0]:
+        return False
+    ddl = row[0]
+    pk_part = ddl[ddl.upper().find('PRIMARY KEY'):] if 'PRIMARY KEY' in ddl.upper() else ''
+    if 'platform' in pk_part.lower():
+        return False                    # 已经是新主键
+
+    cols = {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}
+    if 'platform' not in cols:
+        # `platform` 列由 `_MIGRATIONS` 先补上；这一支只防御「迁移顺序被打乱」
+        # 的异常情况，正常流程不会走到。
+        try:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
+        except sqlite3.Error:
+            return False
+
+    # SQLite 的 DDL 不进事务回滚：失败一次会留下半成品表，让下次重名失败。
+    try:
+        conn.execute(f'DROP TABLE IF EXISTS {table}_new')
+    except sqlite3.Error:
+        pass
+
+    table_cols = [r[1] for r in conn.execute(f'PRAGMA table_info({table})')]
+    # 按**表的实际列**复制，避免手写清单漏列（`hour` 就差点被漏掉）。
+    copy_cols = list(table_cols)
+    col_list = ', '.join(copy_cols)
+    key_cols = {'day', 'hour', 'key_id', 'model', 'realm', 'platform'}
+
+    def _decl(column: str) -> str:
+        if column in ('day', 'model', 'realm', 'platform'):
+            return f'{column} TEXT NOT NULL'
+        if column == 'credit':
+            return 'credit REAL NOT NULL DEFAULT 0'
+        if column == 'credit_units':
+            return 'credit_units INTEGER'
+        return f'{column} INTEGER NOT NULL DEFAULT 0'
+
+    new_decl = ',\n                  '.join(_decl(c) for c in copy_cols)
+    try:
+        with conn:                      # 事务：任一步失败自动回滚
+            conn.execute(f'''
+                CREATE TABLE {table}_new (
+                  {new_decl},
+                  PRIMARY KEY ({', '.join(pk_cols)})
+                )
+            ''')
+            # 同一主键下若有重复行（历史上可能有），累加而不是替换：替换会
+            # 静默丢掉一部分用量，而这几张表本来就是聚合口径，相加才对。
+            sums = ', '.join(
+                c if c in key_cols else f'COALESCE(SUM({c}),0)' for c in copy_cols)
+            group_by = ', '.join(c for c in copy_cols if c in key_cols)
+            conn.execute(
+                f'INSERT INTO {table}_new ({col_list}) '
+                f'SELECT {sums} FROM {table} GROUP BY {group_by}')
+            conn.execute(f'DROP TABLE {table}')
+            conn.execute(f'ALTER TABLE {table}_new RENAME TO {table}')
+        return True
+    except sqlite3.Error as exc:
+        # 与 realm 那次同样刻意不阻断启动：起不来比统计不准严重得多。
+        logger.error('%s 主键迁移到含 platform 失败，该表的平台口径暂不可用'
+                     '（历史数据未受影响，重启会重试）：%s', table, exc)
+        try:
+            conn.execute(f'DROP TABLE IF EXISTS {table}_new')
+        except sqlite3.Error:
+            pass
+        return False
+
+
 def query(sql: str, args: Iterable[Any] = ()) -> list[sqlite3.Row]:
     with _lock:
         return list(connect().execute(sql, tuple(args)).fetchall())
@@ -1106,16 +1234,23 @@ def bump_usage(
     credit: float | None = None,
     realm: str | None = None,
     cache: tuple[int, int] | None = None,
-    *, ts: int | float | None = None,
+    *, ts: int | float | None = None, platform: str | None = None,
 ) -> None:
     """累计当日用量。credit 为本次真实扣费，缺省不计入（不按 0 记）。
 
     realm（cn / global）由调用方按模型名前缀判定后传入；缺省归 cn
     （与 realm_of_model 的口径一致：无前缀即国内版）。
+
+    platform 是**入口平台**（`workbuddy` / `trae` / …），与 `request_logs.platform`
+    同源同义：网关里由 `forced_platform` 那个 ContextVar 给出。必须显式传，
+    否则全部落到空串——而空串在读取侧按 workbuddy 归类，等于把别的平台的量
+    算进 WorkBuddy（正是这次要修的缺陷）。不清楚时（重放等旁路）用
+    `platform_of_row` 的同一套兜底，别在调用点猜。
     """
     event_ts = time.time() if ts is None else ts
     day, hour = day_of(event_ts), hour_of(event_ts)
     r = realm if realm in ('cn', 'global') else realm_of_model(model)
+    plat = (platform or '').strip().lower()
     ch, cm = cache if cache else (0, 0)
     from .ledger import units, SCALE
     amount = units(credit or 0)
@@ -1127,9 +1262,10 @@ def bump_usage(
     # 想要的顺序。`excluded.credit_units` 是本次要加的量。
     execute(
         'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, '
-        'completion_tokens, credit, credit_units, realm, cache_hit_tokens, cache_miss_tokens) '
-        'VALUES(?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?) '
-        'ON CONFLICT(day, key_id, model, realm) DO UPDATE SET '
+        'completion_tokens, credit, credit_units, realm, platform, cache_hit_tokens, '
+        'cache_miss_tokens) '
+        'VALUES(?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?) '
+        'ON CONFLICT(day, key_id, model, realm, platform) DO UPDATE SET '
         '  requests = requests + 1, '
         '  prompt_tokens = prompt_tokens + excluded.prompt_tokens, '
         '  completion_tokens = completion_tokens + excluded.completion_tokens, '
@@ -1138,23 +1274,38 @@ def bump_usage(
         '  cache_hit_tokens = cache_hit_tokens + excluded.cache_hit_tokens, '
         '  cache_miss_tokens = cache_miss_tokens + excluded.cache_miss_tokens',
         (day, key_id, model, prompt_tokens, completion_tokens,
-         amount * 1.0 / SCALE, amount, r, ch, cm, SCALE),
+         amount * 1.0 / SCALE, amount, r, plat, ch, cm, SCALE),
     )
     # 同一份数据的**小时**维度，给「今日」趋势图用。两处必须一起写：只写一处
     # 就会出现「卡片有数、小时图没有」或反过来的分歧（口径一致性见建表注释）。
     execute(
         'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
-        'completion_tokens, credit, credit_units, realm) '
-        'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?) '
-        'ON CONFLICT(day, hour, key_id, model, realm) DO UPDATE SET '
+        'completion_tokens, credit, credit_units, realm, platform) '
+        'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?) '
+        'ON CONFLICT(day, hour, key_id, model, realm, platform) DO UPDATE SET '
         '  requests = requests + 1, '
         '  prompt_tokens = prompt_tokens + excluded.prompt_tokens, '
         '  completion_tokens = completion_tokens + excluded.completion_tokens, '
         '  credit_units = coalesce(credit_units, 0) + excluded.credit_units, '
         '  credit = (coalesce(credit_units, 0) + excluded.credit_units) * 1.0 / ?',
         (day, hour, key_id, model, prompt_tokens, completion_tokens,
-         amount * 1.0 / SCALE, amount, r, SCALE),
+         amount * 1.0 / SCALE, amount, r, plat, SCALE),
     )
+
+
+def platform_of_row(platform: str | None) -> str:
+    """把行里的 `platform` 归一成有意义的平台名。
+
+    **空串按 workbuddy 归类**，与 realm 的处理同一套理由：该列是后加的，存量
+    行里它不存在。凡是没有平台证据的历史量，都归到 WorkBuddy —— 那是升级前
+    唯一在营的平台，也是历史数据的实际来源。把它归到「未知」会让升级后所有
+    历史数字凭空消失；归到 workbuddy 至少与升级前的展示逐字一致。
+
+    这也正是 `bump_usage` 里 `platform` 缺省不能留空的理由：留空会被这里读成
+    workbuddy，于是别的平台的量被静默并进 WorkBuddy —— 就是本次修的缺陷。
+    """
+    p = (platform or '').strip().lower()
+    return p or 'workbuddy'
 
 
 def realm_of_model(model: str | None) -> str:
@@ -1699,22 +1850,28 @@ def clear_task_logs() -> None:
 # 收成常量是为了让「按天」与「按小时」两条回填路径共用同一份规则 —— 分别写就会漂移。
 _USAGE_MODEL_EXPR = "COALESCE(NULLIF(model,''),'')"
 _USAGE_REALM_EXPR = "COALESCE(NULLIF(realm,''),'cn')"
+#: 平台归一：空串（历史行）按 workbuddy 归类，与 `platform_of_row` 同一规则。
+#: **SQL 侧与 Python 侧必须一致**——两边不同就会出现「SQL 分出两组、写库都变
+#: workbuddy」的撞键，那正是 realm 那次线上 500 的成因。
+_USAGE_PLATFORM_EXPR = "COALESCE(NULLIF(platform,''),'workbuddy')"
 
 
 def _usage_expected_rows(bucket_expr: str) -> list[dict]:
     """按 `bucket_expr`（`day_sql('ts')` 或 `hour_sql('ts')`）聚合请求日志。
 
-    返回的每一行是「这个桶 × 密钥 × 模型 × 版本」应有的用量 —— 回填与重建都以
-    它为准（请求日志是唯一的原始事实）。
+    返回的每一行是「这个桶 × 密钥 × 模型 × 版本 × 平台」应有的用量 —— 回填与
+    重建都以它为准（请求日志是唯一的原始事实）。
     """
     return query(
         f"SELECT {bucket_expr} AS bucket, key_id, "
         f"{_USAGE_MODEL_EXPR} AS model, {_USAGE_REALM_EXPR} AS realm, "
+        f"{_USAGE_PLATFORM_EXPR} AS platform, "
         "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
         "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, COALESCE(SUM(cache_miss_tokens),0) AS cm "
         "FROM request_logs WHERE key_id IS NOT NULL "
-        f"GROUP BY {bucket_expr}, key_id, {_USAGE_MODEL_EXPR}, {_USAGE_REALM_EXPR}"
+        f"GROUP BY {bucket_expr}, key_id, {_USAGE_MODEL_EXPR}, {_USAGE_REALM_EXPR}, "
+        f"{_USAGE_PLATFORM_EXPR}"
     )
 
 def _require_legacy_repair():
@@ -1751,27 +1908,33 @@ def backfill_usage_from_logs() -> dict:
     #   SQL 的 COALESCE 不处理空串、Python 的 `or` 会 —— 两边规则必须一致）。
     model_expr = _USAGE_MODEL_EXPR
     realm_expr = _USAGE_REALM_EXPR
+    platform_expr = _USAGE_PLATFORM_EXPR
     day_expr = day_sql('ts')
     expected = query(
         f"SELECT {day_expr} AS day, key_id, {model_expr} AS model, {realm_expr} AS realm, "
+        f"{platform_expr} AS platform, "
         "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
         "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, COALESCE(SUM(cache_miss_tokens),0) AS cm "
         f"FROM request_logs WHERE key_id IS NOT NULL "
-        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}"
+        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}, {platform_expr}"
     )
-    # 键含 realm：两个版本的同名模型是不同行，否则回填会把它们并成一条
+    # 键含 realm 与 platform：两个版本的同名模型、两个平台的同名模型都是不同行，
+    # 否则回填会把它们并成一条。
     current = {
-        (r['day'], r['key_id'], r['model'], r['realm'] or 'cn'): r
+        (r['day'], r['key_id'], r['model'], r['realm'] or 'cn',
+         platform_of_row(r['platform'])): r
         for r in query(
-            'SELECT day, key_id, model, realm, requests, prompt_tokens, completion_tokens, credit, cache_hit_tokens, cache_miss_tokens FROM usage_daily'
+            'SELECT day, key_id, model, realm, platform, requests, prompt_tokens, '
+            'completion_tokens, credit, cache_hit_tokens, cache_miss_tokens FROM usage_daily'
         )
     }
 
     fixed = 0
     added_requests = added_tokens = 0
     for row in expected:
-        key = (row['day'], row['key_id'], row['model'], row['realm'] or 'cn')
+        key = (row['day'], row['key_id'], row['model'], row['realm'] or 'cn',
+               platform_of_row(row['platform']))
         cur = current.get(key)
         cur_req = int(cur['requests']) if cur else 0
         cur_pt = int(cur['prompt_tokens']) if cur else 0
@@ -1787,9 +1950,11 @@ def backfill_usage_from_logs() -> dict:
         if d_req <= 0 and d_pt <= 0 and d_ct <= 0 and d_ch <= 0 and d_cm <= 0:
             continue
         execute(
-            'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, completion_tokens, credit, realm, cache_hit_tokens, cache_miss_tokens) '
-            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
-            'ON CONFLICT(day, key_id, model, realm) DO UPDATE SET '
+            'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, '
+            'completion_tokens, credit, realm, platform, cache_hit_tokens, '
+            'cache_miss_tokens) '
+            'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(day, key_id, model, realm, platform) DO UPDATE SET '
             '  requests = MAX(requests, excluded.requests), '
             '  prompt_tokens = MAX(prompt_tokens, excluded.prompt_tokens), '
             '  completion_tokens = MAX(completion_tokens, excluded.completion_tokens), '
@@ -1798,7 +1963,8 @@ def backfill_usage_from_logs() -> dict:
             '  cache_miss_tokens = MAX(cache_miss_tokens, excluded.cache_miss_tokens)',
             (row['day'], row['key_id'], row['model'], int(row['requests']),
              int(row['pt']), int(row['ct']), float(row['cr'] or 0),
-             str(row['realm'] or 'cn'), int(row['ch'] or 0), int(row['cm'] or 0)),
+             str(row['realm'] or 'cn'), platform_of_row(row['platform']),
+             int(row['ch'] or 0), int(row['cm'] or 0)),
         )
         fixed += 1
         added_requests += max(0, d_req)
@@ -1821,9 +1987,10 @@ def _backfill_hourly_from_logs() -> int:
     """按小时回填 usage_hourly（幂等，MAX 语义，与按天那条同一规则）。返回修复桶数。"""
     expected = _usage_expected_rows(hour_sql('ts'))
     current = {
-        (r['day'], r['hour'], r['key_id'], r['model'], r['realm'] or 'cn'): r
-        for r in query('SELECT day, hour, key_id, model, realm, requests, prompt_tokens, '
-                       'completion_tokens FROM usage_hourly')
+        (r['day'], r['hour'], r['key_id'], r['model'], r['realm'] or 'cn',
+         platform_of_row(r['platform'])): r
+        for r in query('SELECT day, hour, key_id, model, realm, platform, requests, '
+                       'prompt_tokens, completion_tokens FROM usage_hourly')
     }
     fixed = 0
     for row in expected:
@@ -1831,7 +1998,8 @@ def _backfill_hourly_from_logs() -> int:
         if len(bucket) < 13:            # 'YYYY-MM-DD HH' —— 形态不对就跳过（不猜）
             continue
         day, hour = bucket[:10], int(bucket[11:13])
-        key = (day, hour, row['key_id'], row['model'], row['realm'] or 'cn')
+        plat = platform_of_row(row['platform'])
+        key = (day, hour, row['key_id'], row['model'], row['realm'] or 'cn', plat)
         cur = current.get(key)
         cur_req = int(cur['requests']) if cur else 0
         cur_pt = int(cur['prompt_tokens']) if cur else 0
@@ -1841,15 +2009,15 @@ def _backfill_hourly_from_logs() -> int:
             continue
         execute(
             'INSERT INTO usage_hourly(day, hour, key_id, model, requests, prompt_tokens, '
-            'completion_tokens, credit, realm) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) '
-            'ON CONFLICT(day, hour, key_id, model, realm) DO UPDATE SET '
+            'completion_tokens, credit, realm, platform) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?) '
+            'ON CONFLICT(day, hour, key_id, model, realm, platform) DO UPDATE SET '
             '  requests = MAX(requests, excluded.requests), '
             '  prompt_tokens = MAX(prompt_tokens, excluded.prompt_tokens), '
             '  completion_tokens = MAX(completion_tokens, excluded.completion_tokens), '
             '  credit = MAX(credit, excluded.credit)',
             (day, hour, row['key_id'], row['model'], int(row['requests']),
              int(row['pt']), int(row['ct']), float(row['cr'] or 0),
-             str(row['realm'] or 'cn')),
+             str(row['realm'] or 'cn'), plat),
         )
         fixed += 1
     _sync_legacy_credit_units(connect())
@@ -1877,16 +2045,120 @@ def ensure_hourly_today() -> bool:
         return False                    # 旁路操作：失败不影响启动
 
 
-def hourly_rows(day: str, realm: str | None = None) -> list[dict]:
-    """某天**按小时**的用量（`/api/stats/hourly` 用）。realm 为空不过滤。"""
+def backfill_usage_platform_from_logs() -> dict:
+    """用请求日志给 `usage_daily` / `usage_hourly` 补上**平台**列（幂等）。
+
+    背景：平台列是新加的，存量行一律是空串（`_rebuild_usage_platform_pk` 的
+    注释解释了为什么不能猜）。而 `request_logs.platform` 一直是有的，所以
+    能查实的行可以精确补上：按 (day, key_id, model, realm) 找到日志里的平台，
+    把那一行拆成对应平台的若干行。
+
+    **只在整组证据指向同一个平台时才改写**。同一组（同一天同一密钥同一模型
+    同一版本）若在日志里既有 WorkBuddy 又有 Trae 的调用，说明这两段用量本该
+    分成两行，但聚合表里已经合并成一行、无法反推各占多少 —— 那种情况保持
+    空串（= 按 workbuddy 展示），并在返回值里如实计数，不假装修好了。
+
+    request_logs 有 90 天保留期，所以更早的行永远补不上：那是证据缺失，
+    不是漏做。
+    """
+    model_expr = _USAGE_MODEL_EXPR
+    realm_expr = _USAGE_REALM_EXPR
+    plat_expr = _USAGE_PLATFORM_EXPR
+    day_expr = day_sql('ts')
+    # 每个 (day,key,model,realm) 组的平台分布。只有恰好一个平台时才能改写。
+    groups = query(
+        f"SELECT {day_expr} AS day, key_id, {model_expr} AS model, "
+        f"{realm_expr} AS realm, {plat_expr} AS platform, COUNT(*) AS n "
+        "FROM request_logs WHERE key_id IS NOT NULL "
+        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}, {plat_expr}"
+    )
+    by_group: dict[tuple, list[tuple[str, int]]] = {}
+    for g in groups:
+        key = (g['day'], g['key_id'], g['model'], g['realm'])
+        by_group.setdefault(key, []).append((g['platform'], int(g['n'] or 0)))
+
+    pending = query(
+        'SELECT day, key_id, model, realm FROM usage_daily '
+        "WHERE COALESCE(platform,'') = ''")
+    resolved = ambiguous = 0
+    for row in pending:
+        key = (row['day'], row['key_id'], row['model'], row['realm'] or 'cn')
+        seen = by_group.get(key) or []
+        if len(seen) != 1:
+            if seen:
+                ambiguous += 1
+            continue                    # 没证据 / 证据冲突：保持空串，不猜
+        plat = seen[0][0]
+        if plat == 'workbuddy':
+            # 空串本来就按 workbuddy 读，写成显式值只是把口径钉死。
+            pass
+        execute(
+            "UPDATE usage_daily SET platform = ? "
+            "WHERE day = ? AND key_id = ? AND model = ? AND realm = ? "
+            "AND COALESCE(platform,'') = ''",
+            (plat, row['day'], row['key_id'], row['model'], row['realm'] or 'cn'),
+        )
+        resolved += 1
+
+    # 小时表同一套规则（键多一个 hour）。
+    h_groups = query(
+        f"SELECT {day_expr} AS day, {hour_sql('ts')} AS hour_sql, key_id, "
+        f"{model_expr} AS model, {realm_expr} AS realm, {plat_expr} AS platform, "
+        "COUNT(*) AS n FROM request_logs WHERE key_id IS NOT NULL "
+        f"GROUP BY {day_expr}, {hour_sql('ts')}, key_id, {model_expr}, {realm_expr}, "
+        f"{plat_expr}"
+    )
+    h_by_group: dict[tuple, list[str]] = {}
+    for g in h_groups:
+        bucket = str(g['hour_sql'] or '')
+        if len(bucket) < 13:
+            continue
+        key = (bucket[:10], int(bucket[11:13]), g['key_id'], g['model'], g['realm'])
+        h_by_group.setdefault(key, []).append(g['platform'])
+    h_pending = query(
+        'SELECT day, hour, key_id, model, realm FROM usage_hourly '
+        "WHERE COALESCE(platform,'') = ''")
+    h_resolved = 0
+    for row in h_pending:
+        key = (row['day'], int(row['hour']), row['key_id'], row['model'],
+               row['realm'] or 'cn')
+        seen = h_by_group.get(key) or []
+        if len(seen) != 1:
+            continue
+        execute(
+            "UPDATE usage_hourly SET platform = ? "
+            "WHERE day = ? AND hour = ? AND key_id = ? AND model = ? AND realm = ? "
+            "AND COALESCE(platform,'') = ''",
+            (seen[0], row['day'], int(row['hour']), row['key_id'], row['model'],
+             row['realm'] or 'cn'),
+        )
+        h_resolved += 1
+    return {
+        'usage_daily_resolved': resolved,
+        'usage_hourly_resolved': h_resolved,
+        'ambiguous_left_blank': ambiguous,
+        'unresolved_kept_as_workbuddy': len(pending) - resolved,
+        'note': 'request_logs 保留 90 天；更早的行没有平台证据，按 workbuddy 展示',
+    }
+
+
+def hourly_rows(day: str, realm: str | None = None,
+                platform: str | None = None) -> list[dict]:
+    """某天**按小时**的用量（`/api/stats/hourly` 用）。
+
+    realm / platform 为空不过滤；两者可独立使用（界面上是「版本」与「平台」
+    两个互不影响的切换器）。
+    """
     rf = ' AND realm = ?' if realm in ('cn', 'global') else ''
-    args: tuple = (day,) + ((realm,) if rf else ())
+    pf = ' AND platform = ?' if (platform or '').strip() else ''
+    args: tuple = ((day,) + ((realm,) if rf else ())
+                   + ((platform.strip().lower(),) if pf else ()))
     return query(
         'SELECT hour, SUM(requests) AS requests, '
         'SUM(prompt_tokens) AS prompt_tokens, '
         'SUM(completion_tokens) AS completion_tokens, '
         'COALESCE(SUM(credit),0) AS credit '
-        f'FROM usage_hourly WHERE day = ?{rf} GROUP BY hour ORDER BY hour ASC',
+        f'FROM usage_hourly WHERE day = ?{rf}{pf} GROUP BY hour ORDER BY hour ASC',
         args,
     )
 
@@ -1921,14 +2193,16 @@ def rebuild_usage_from_logs() -> dict:
     # 与 Python 的 `or 'cn'` 完全一致。
     model_expr = _USAGE_MODEL_EXPR
     realm_expr = _USAGE_REALM_EXPR
+    platform_expr = _USAGE_PLATFORM_EXPR
     day_expr = day_sql('ts')
     expected = query(
         f"SELECT {day_expr} AS day, key_id, {model_expr} AS model, {realm_expr} AS realm, "
+        f"{platform_expr} AS platform, "
         "COUNT(*) AS requests, COALESCE(SUM(prompt_tokens),0) AS pt, "
         "COALESCE(SUM(completion_tokens),0) AS ct, COALESCE(SUM(credit),0) AS cr, "
         "COALESCE(SUM(cache_hit_tokens),0) AS ch, COALESCE(SUM(cache_miss_tokens),0) AS cm "
         f"FROM request_logs WHERE key_id IS NOT NULL "
-        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}"
+        f"GROUP BY {day_expr}, key_id, {model_expr}, {realm_expr}, {platform_expr}"
     )
     before = query_one('SELECT COUNT(*) AS c, COALESCE(SUM(requests),0) AS r, '
                        'COALESCE(SUM(prompt_tokens+completion_tokens),0) AS t FROM usage_daily')
@@ -1952,12 +2226,13 @@ def rebuild_usage_from_logs() -> dict:
             conn.execute('DELETE FROM usage_daily')
             conn.executemany(
                 'INSERT INTO usage_daily(day, key_id, model, requests, prompt_tokens, '
-                'completion_tokens, credit, credit_units, realm, cache_hit_tokens, '
-                'cache_miss_tokens) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'completion_tokens, credit, credit_units, realm, platform, '
+                'cache_hit_tokens, cache_miss_tokens) '
+                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 [(row['day'], row['key_id'], row['model'], int(row['requests']),
                   int(row['pt']), int(row['ct']), _amounts(row['cr'])[1],
                   _amounts(row['cr'])[0],
-                  str(row['realm'] or 'cn'),
+                  str(row['realm'] or 'cn'), platform_of_row(row['platform']),
                   int(row['ch'] or 0), int(row['cm'] or 0)) for row in expected],
             )
             # 小时维度与按天**同一事务**重建：只重建一处会让「今日」图与卡片
@@ -1966,12 +2241,12 @@ def rebuild_usage_from_logs() -> dict:
             hourly_rows = _usage_expected_rows(hour_sql('ts'))
             conn.executemany(
                 'INSERT INTO usage_hourly(day, hour, key_id, model, requests, '
-                'prompt_tokens, completion_tokens, credit, credit_units, realm) '
-                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                'prompt_tokens, completion_tokens, credit, credit_units, realm, platform) '
+                'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
                 [(str(row['bucket'])[:10], int(str(row['bucket'])[11:13]), row['key_id'],
                   row['model'], int(row['requests']), int(row['pt']), int(row['ct']),
                   _amounts(row['cr'])[1], _amounts(row['cr'])[0],
-                  str(row['realm'] or 'cn'))
+                  str(row['realm'] or 'cn'), platform_of_row(row['platform']))
                  for row in hourly_rows if len(str(row['bucket'] or '')) >= 13],
             )
             conn.commit()

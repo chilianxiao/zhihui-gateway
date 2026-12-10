@@ -213,25 +213,35 @@ def usage_matrix(since: str, request: Request, response: Response,
     if not isinstance(since, str) or not _DATE_RE.match(since.strip()):
         raise HTTPException(status_code=400, detail='since 必须是 YYYY-MM-DD')
     since = since.strip()
+    # 平台：本族端点是 **WorkBuddy 适配器**的读通道（QTG 用它读 Manager 的
+    # WorkBuddy 用量），所以只取 workbuddy 的行。`usage_daily` 里混着 Trae 等
+    # 平台的量，不过滤会让 QTG 的 WorkBuddy 统计把别的平台算进来 —— 与
+    # `routers/stats.py` 的 PLATFORM_SCOPE_SQL 同一个修复。
     rows = db.query(
         'SELECT day, model, requests, prompt_tokens, completion_tokens, credit, realm '
-        'FROM usage_daily WHERE day >= ? ORDER BY day',
+        'FROM usage_daily '
+        "WHERE day >= ? AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy' "
+        'ORDER BY day',
         (since,),
     )
     # 与 QTG 的 usage() 同口径：status >= 400 或 status = 0（0 = 上游未回状态），
-    # 不按 realm 过滤、不要求 key_id 非空（QTG 现有实现如此）。
+    # 不按 realm 过滤、不要求 key_id 非空（QTG 现有实现如此）。平台按 workbuddy
+    # 筛：失败数与上面对量同属一份 WorkBuddy 口径，混入别的平台会自相矛盾。
     failure_rows = db.query(
         "SELECT date(ts, 'unixepoch', '+8 hours') AS day, "
         "       SUM(CASE WHEN status >= 400 OR status = 0 THEN 1 ELSE 0 END) AS n "
         "  FROM request_logs"
         " WHERE ts >= strftime('%s', ?)"
+        "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
         " GROUP BY day",
         (f'{since} 00:00:00',),
     )
     realm_failures=db.query(
         "SELECT date(ts,'unixepoch','+8 hours') AS day, COALESCE(realm,'unknown') AS realm, "
         "SUM(CASE WHEN status>=400 OR status=0 THEN 1 ELSE 0 END) AS n "
-        "FROM request_logs WHERE ts>=strftime('%s',?) GROUP BY day,realm",
+        "FROM request_logs WHERE ts>=strftime('%s',?) "
+        "  AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy' "
+        "GROUP BY day,realm",
         (f'{since} 00:00:00',))
     return _with_scope(request, response, {
         'version': READ_API_VERSION,
@@ -270,7 +280,8 @@ def usage_totals(request: Request, response: Response,
         '       SUM(prompt_tokens) AS prompt_tokens, '
         '       SUM(completion_tokens) AS completion_tokens, '
         '       SUM(credit) AS credits '
-        'FROM usage_daily'
+        'FROM usage_daily '
+        "WHERE COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
     )
     return _with_scope(request, response, {
         'version': READ_API_VERSION,

@@ -94,10 +94,13 @@ def _day_start_epoch(day: str) -> int:
                .replace(tzinfo=db._DAY_TZ).timestamp())
 
 
-def _sql_cache_requests(conn: sqlite3.Connection, since: str, realm: str, dimension: str) -> dict:
+def _sql_cache_requests(conn: sqlite3.Connection, since: str, realm: str,
+                        dimension: str) -> dict:
     epoch = _day_start_epoch(since)
     try:
-        return cachemetrics.request_rates(conn.execute, epoch, realm, dimension, normalize_models=False)
+        return cachemetrics.request_rates(conn.execute, epoch, realm, dimension,
+                                         normalize_models=False,
+                                         platform='workbuddy')
     except sqlite3.Error:
         # Legacy schemas cannot supply per-request cache observations.
         return {}
@@ -114,7 +117,10 @@ def _sql_throughput(conn: sqlite3.Connection, since: str, realm: str, dimension:
             "WHERE ts >= ? AND status >= 200 AND status < 300 AND completion_tokens > 0 "
             "AND (terminal_state IS NULL OR terminal_state = 'completed') "
             "AND COALESCE(first_token_ms,0) >= 0 "
-            "AND latency_ms > COALESCE(first_token_ms,0)" + rf + " GROUP BY " + group,
+            "AND latency_ms > COALESCE(first_token_ms,0)"
+            # 与用量同一平台口径（本函数只服务 WorkBuddy 适配器）
+            " AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+            + rf + " GROUP BY " + group,
             (epoch,) + ((realm,) if rf else ()),
         ).fetchall()
     except sqlite3.Error:
@@ -479,14 +485,20 @@ class WorkBuddyAdapter(BaseAdapter):
     # ---------------- 用量 ----------------
     # ---------------- 用量统计（照抄 workbuddy manager 的口径） ----------------
     def _stats_agg(self, conn, where: str, args: tuple, realm: str):
-        """按 manager 的写法汇总 usage_daily：requests / tokens / credit。"""
+        """按 manager 的写法汇总 usage_daily：requests / tokens / credit。
+
+        平台恒定为 workbuddy：这是 WorkBuddy 适配器，而 `usage_daily` 里同时
+        存着别的平台的量。不过滤时两边读到同一份全平台合计 —— 线上实测
+        WorkBuddy 与 Trae 的「今日 Token」各显示 60.03M，差 5k。
+        """
         rf = " AND realm = ?" if realm in ("cn", "global") else ""
         rargs = (realm,) if rf else ()
         row = conn.execute(
             "SELECT COALESCE(SUM(requests),0),"
             "       COALESCE(SUM(prompt_tokens + completion_tokens),0),"
             "       COALESCE(SUM(credit),0)"
-            "  FROM usage_daily WHERE " + where + rf,
+            "  FROM usage_daily WHERE " + where
+            + " AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'" + rf,
             args + rargs,
         ).fetchone()
         return int(row[0] or 0), int(row[1] or 0), float(row[2] or 0)
@@ -534,14 +546,16 @@ class WorkBuddyAdapter(BaseAdapter):
             rargs = (realm,) if rf else ()
             if realm in ("cn", "global"):
                 active = conn.execute(
-                    "SELECT COUNT(DISTINCT key_id) FROM usage_daily WHERE realm = ?",
+                    "SELECT COUNT(DISTINCT key_id) FROM usage_daily WHERE realm = ?"
+                    "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'",
                     (realm,)).fetchone()[0]
             else:
                 active = conn.execute(
                     "SELECT COUNT(*) FROM api_keys WHERE enabled = 1").fetchone()[0]
             top = conn.execute(
                 "SELECT model, SUM(requests + prompt_tokens + completion_tokens) AS score"
-                "  FROM usage_daily WHERE 1=1" + rf +
+                "  FROM usage_daily"
+                " WHERE COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'" + rf +
                 " GROUP BY model ORDER BY score DESC LIMIT 1", rargs).fetchone()
             return {
                 "today_requests": t_req,
@@ -604,7 +618,9 @@ class WorkBuddyAdapter(BaseAdapter):
             cur = conn.execute(
                 "SELECT hour, SUM(requests), SUM(prompt_tokens), SUM(completion_tokens),"
                 "       COALESCE(SUM(credit),0)"
-                "  FROM usage_hourly WHERE day = ?" + rf + " GROUP BY hour", args)
+                "  FROM usage_hourly WHERE day = ?"
+                "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+                + rf + " GROUP BY hour", args)
             by_hour = {int(r[0]): r for r in cur.fetchall()}
             fails: Dict[int, int] = {}
             try:
@@ -615,7 +631,9 @@ class WorkBuddyAdapter(BaseAdapter):
                 cur2 = conn.execute(
                     "SELECT strftime('%H', ts, 'unixepoch', '+8 hours') AS h, COUNT(*)"
                     "  FROM request_logs WHERE ts >= ? AND ts < ? AND status >= 400"
-                    "   AND key_id IS NOT NULL" + rf2 + " GROUP BY h", a2)
+                    "   AND key_id IS NOT NULL"
+                    "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+                    + rf2 + " GROUP BY h", a2)
                 for h, n in cur2.fetchall():
                     if h is not None:
                         fails[int(h)] = int(n)
@@ -687,7 +705,9 @@ class WorkBuddyAdapter(BaseAdapter):
             expense: Dict[str, float] = {}
             for day, c in conn.execute(
                 "SELECT day, COALESCE(SUM(credit),0) FROM usage_daily"
-                " WHERE day >= ?" + rf + " GROUP BY day", (since,) + rargs).fetchall():
+                " WHERE day >= ?"
+                "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+                + rf + " GROUP BY day", (since,) + rargs).fetchall():
                 expense[str(day)] = float(c or 0)
             income: Dict[str, float] = {}
             try:
@@ -797,7 +817,9 @@ class WorkBuddyAdapter(BaseAdapter):
                 "       SUM(completion_tokens), COALESCE(SUM(credit),0),"
                 "       COALESCE(SUM(cache_hit_tokens),0),"
                 "       COALESCE(SUM(cache_miss_tokens),0)"
-                "  FROM usage_daily WHERE day >= ?" + rf +
+                "  FROM usage_daily WHERE day >= ?"
+                "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+                + rf +
                 " GROUP BY model ORDER BY SUM(prompt_tokens + completion_tokens) DESC",
                 args,
             )
@@ -857,7 +879,9 @@ class WorkBuddyAdapter(BaseAdapter):
                 "       COALESCE(SUM(u.cache_hit_tokens),0),"
                 "       COALESCE(SUM(u.cache_miss_tokens),0), k.id"
                 "  FROM usage_daily u INNER JOIN api_keys k ON k.id = u.key_id"
-                " WHERE u.day >= ?" + rf +
+                " WHERE u.day >= ?"
+                "   AND COALESCE(NULLIF(u.platform,''),'workbuddy') = 'workbuddy'"
+                + rf +
                 " GROUP BY u.key_id ORDER BY SUM(u.prompt_tokens + u.completion_tokens) DESC",
                 args,
             )
@@ -917,6 +941,7 @@ class WorkBuddyAdapter(BaseAdapter):
             rows = [tuple(r) for r in conn.execute(
                 "SELECT day, model, requests, prompt_tokens, completion_tokens,"
                 "       credit, realm FROM usage_daily WHERE day >= ?"
+                "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
                 " ORDER BY day",
                 (since,),
             ).fetchall()]
@@ -927,6 +952,7 @@ class WorkBuddyAdapter(BaseAdapter):
                     "       SUM(CASE WHEN status >= 400 OR status = 0 THEN 1 ELSE 0 END)"
                     "  FROM request_logs"
                     " WHERE ts >= strftime('%s', ?)"
+                    "   AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
                     " GROUP BY d, realm",
                     (since + " 00:00:00",),
                 ).fetchall() if d is not None}
@@ -1042,6 +1068,7 @@ class WorkBuddyAdapter(BaseAdapter):
             cur = conn.execute(
                 "SELECT SUM(requests), SUM(prompt_tokens), SUM(completion_tokens),"
                 "       SUM(credit) FROM usage_daily"
+                " WHERE COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
             )
             row = cur.fetchone() or (0, 0, 0, 0)
             return self._build_analytics(row[0], row[1], row[2], row[3])

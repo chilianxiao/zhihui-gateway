@@ -383,7 +383,10 @@ def _touch(entry: dict, plan: dict) -> None:
         db.bump_usage(key_id, facts.get('model') or '', pt, ct, credit,
                       realm=facts.get('realm'),
                       cache=(facts.get('cache_hit_tokens') or 0,
-                             facts.get('cache_miss_tokens') or 0), ts=event_ts)
+                             facts.get('cache_miss_tokens') or 0), ts=event_ts,
+                      # 与 `_record` 写 `request_logs.platform` 同一个来源：
+                      # 重放线程里没有 ContextVar，事实里带的那一格才可信。
+                      platform=facts.get('platform'))
 
 
 def _events(entry: dict, *, counted: bool | None = None) -> None:

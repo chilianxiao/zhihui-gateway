@@ -15,6 +15,21 @@ from ..services import wb2api
 # 2026-10-27 统计归一（用户需求）：国内版 cn: 前缀是上游路由约定，统计展示一律剥掉、同名合并；global: 原样保留。
 MODEL_BARE_SQL = "CASE WHEN model LIKE 'cn:%' THEN substr(model, 4) ELSE model END"
 
+# ── 平台口径（2026-12-10 修）─────────────────────────────────────────────
+#
+# **本路由只服务 WorkBuddy 视图。** Trae / 豆包 的统计在 `qtgcore/routers/
+# compat_stats.py`，由 `main._qtg_platform_route` 按 `X-QTG-Platform` 分流过去；
+# 本文件的 handler 只会在「平台=workbuddy（或没带平台）」时被调到。
+#
+# 但 `usage_daily` 里**混着所有平台的量**：Trae 密钥的调用也由同一个网关
+# `bump_usage` 记账，只是 `platform` 列不同。不按它过滤的后果是实测到的：
+# WorkBuddy 与 Trae 两张卡片的「今日 Token」几乎相同（60.03M vs 60.03M），
+# 因为两边读的都是同一份「全平台合计」。
+#
+# 历史行 `platform` 是空串（该列上线前的数据没有平台证据），按 workbuddy
+# 归类——与 `db.platform_of_row` 同一套规则，也与升级前的展示逐字一致。
+PLATFORM_SCOPE_SQL = "COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
+
 router = APIRouter(prefix='/api/stats', tags=['stats'])
 
 
@@ -96,6 +111,8 @@ def _throughput_by_dimension(days: int, realm: str | None, dimension: str) -> di
         # 生成耗时必须为正：latency=0 或 latency<=first_token 的记录算不出速率，
         # 留在分母外也不该把它们的 token 计进分子（否则速率会虚高一倍）。
         'AND latency_ms > COALESCE(first_token_ms, 0)'
+        # 平台口径与用量表一致：本路由只服务 WorkBuddy 视图。
+        " AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'"
         f'{rf} GROUP BY ' + group,
         args,
     )
@@ -178,6 +195,8 @@ def credit_reconcile(user: dict = Depends(security.current_user)) -> dict:
     row = dict(db.query_one(
         'SELECT r.*, '
         ' (SELECT COALESCE(SUM(credit_units),0)/1000000.0 FROM usage_events) AS ledger, '
+        # 对账端点**不按平台过滤**：detail（request_logs）与 enforced（api_keys）
+        # 本来就是全平台的终身累计，只筛 daily 会让三面口径互不可比。
         ' (SELECT COALESCE(SUM(COALESCE(credit_units, CAST(credit*1000000 AS INTEGER))),0)/1000000.0 FROM usage_daily) AS daily, '
         ' (SELECT COALESCE(SUM(used_credit_units),0)/1000000.0 FROM api_keys) AS enforced '
         'FROM (SELECT COALESCE(SUM(l.credit),0) AS detail,COUNT(l.credit) AS detail_known_rows,'
@@ -228,7 +247,8 @@ def summary(realm: str | None = None,
     """
     today = db.day_of()
     week = _since(7)
-    # 过滤片段：realm 为空不过滤（保持既有行为），非空则按列匹配
+    # 过滤片段：realm 为空不过滤（保持既有行为），非空则按列匹配。
+    # 平台恒定过滤（见 PLATFORM_SCOPE_SQL 的说明）：本路由只回答 WorkBuddy。
     rf = ' AND realm = ?' if _norm_realm(realm) else ''
     rargs: tuple = (realm,) if rf else ()
 
@@ -236,7 +256,8 @@ def summary(realm: str | None = None,
         row = db.query_one(
             f'SELECT COALESCE(SUM(requests),0) AS r, '
             f'COALESCE(SUM(prompt_tokens + completion_tokens),0) AS t, '
-            f'COALESCE(SUM(credit),0) AS c FROM usage_daily WHERE {where}{rf}',
+            f'COALESCE(SUM(credit),0) AS c FROM usage_daily '
+            f'WHERE {where} AND {PLATFORM_SCOPE_SQL}{rf}',
             args + rargs,
         )
         return int(row['r']), int(row['t']), float(row['c'] or 0)
@@ -250,14 +271,16 @@ def summary(realm: str | None = None,
     # ——后者在架构上不存在。如实标注口径，避免让人以为密钥是隔离的。
     if _norm_realm(realm):
         active_keys = db.query_one(
-            'SELECT COUNT(DISTINCT key_id) AS c FROM usage_daily WHERE realm = ?',
+            f'SELECT COUNT(DISTINCT key_id) AS c FROM usage_daily '
+            f'WHERE realm = ? AND {PLATFORM_SCOPE_SQL}',
             (realm,),
         )['c']
     else:
         active_keys = db.query_one('SELECT COUNT(*) AS c FROM api_keys WHERE enabled = 1')['c']
     top = db.query_one(
         'SELECT ' + MODEL_BARE_SQL + ' AS model, SUM(requests + prompt_tokens + completion_tokens) AS score '
-        f'FROM usage_daily WHERE 1=1{rf} GROUP BY ' + MODEL_BARE_SQL + ' ORDER BY score DESC LIMIT 1',
+        f'FROM usage_daily WHERE {PLATFORM_SCOPE_SQL}{rf} '
+        'GROUP BY ' + MODEL_BARE_SQL + ' ORDER BY score DESC LIMIT 1',
         rargs,
     )
     return {
@@ -534,7 +557,8 @@ def _failures(realm: str | None = None) -> dict:
                 f"AND status <> {CLIENT_CLOSED} THEN 1 ELSE 0 END) AS c4, "
                 f"SUM(CASE WHEN status >= 500 THEN 1 ELSE 0 END) AS c5, "
                 f"SUM(CASE WHEN status = {CLIENT_CLOSED} THEN 1 ELSE 0 END) AS cc "
-                f"FROM request_logs WHERE ts >= ? AND key_id IS NOT NULL{rf}",
+                f"FROM request_logs WHERE ts >= ? AND key_id IS NOT NULL"
+                f" AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'{rf}",
                 args,
             )
             if row:
@@ -589,7 +613,8 @@ def _usage_health(today: str, today_requests: int, realm: str | None = None) -> 
         # 全算成今天 —— 那比慢更糟（数字直接错）。所以这里明确写 `< 次日零点`。
         logs_today = db.query_one(
             f'SELECT COUNT(*) AS c FROM request_logs '
-            f'WHERE ts >= ? AND ts < ? AND {should}{rgt}',
+            f'WHERE ts >= ? AND ts < ? AND {should}'
+            f" AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'{rgt}",
             (db.day_start_ts(today), db.day_start_ts(today) + 86400)
             + (('cn', realm) if rgt else ()),
         )
@@ -652,7 +677,8 @@ def daily(days: int = 30, realm: str | None = None,
         'COALESCE(SUM(credit),0) AS credit, '
         'COALESCE(SUM(cache_hit_tokens),0) AS cache_hit_tokens, '
         'COALESCE(SUM(cache_miss_tokens),0) AS cache_miss_tokens '
-        f'FROM usage_daily WHERE day >= ?{rf} GROUP BY day ORDER BY day ASC',
+        f'FROM usage_daily WHERE day >= ? AND {PLATFORM_SCOPE_SQL}{rf} '
+        'GROUP BY day ORDER BY day ASC',
         args,
     )
     failures = _daily_failures(days, realm)
@@ -697,7 +723,8 @@ def _daily_failures(days: int, realm: str | None = None) -> dict[str, int]:
         rows = db.query(
             f"SELECT {db.day_sql('ts')} AS day, COUNT(*) AS n FROM request_logs "
             f"WHERE ts >= ? AND status >= 400 AND status <> {CLIENT_CLOSED} "
-            f"AND key_id IS NOT NULL{rf} "
+            f"AND key_id IS NOT NULL"
+            f" AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'{rf} "
             f'GROUP BY day',
             args,
         )
@@ -733,7 +760,8 @@ def hourly(day: str | None = None, realm: str | None = None,
         'SUM(prompt_tokens) AS prompt_tokens, '
         'SUM(completion_tokens) AS completion_tokens, '
         'COALESCE(SUM(credit),0) AS credit '
-        f'FROM usage_hourly WHERE day = ?{rf} GROUP BY hour ORDER BY hour ASC',
+        f'FROM usage_hourly WHERE day = ? AND {PLATFORM_SCOPE_SQL}{rf} '
+        'GROUP BY hour ORDER BY hour ASC',
         (d,) + rargs,
     )
     by_hour = {int(r['hour']): r for r in rows}
@@ -762,7 +790,8 @@ def _hourly_failures(day: str, realm: str | None = None) -> dict[int, int]:
         rows = db.query(
             f"SELECT {db.hour_sql('ts')} AS bucket, COUNT(*) AS n FROM request_logs "
             f"WHERE ts >= ? AND ts < ? AND status >= 400 AND status <> {CLIENT_CLOSED} "
-            f"AND key_id IS NOT NULL{rf} "
+            f"AND key_id IS NOT NULL"
+            f" AND COALESCE(NULLIF(platform,''),'workbuddy') = 'workbuddy'{rf} "
             f'GROUP BY bucket',
             args,
         )
@@ -848,14 +877,14 @@ def credits_flow(days: int = 30, realm: str | None = None,
     # 「今日」合计永远是 0。CI 跑在 UTC，这个错就露出来了。
     today = db.day_of(time.time())
 
-    # 支出：usage_daily 带 realm 列，可直接筛
+    # 支出：usage_daily 带 realm 列，可直接筛（平台同样恒定筛，见 PLATFORM_SCOPE_SQL）
     rf = ' AND realm = ?' if _norm_realm(realm) else ''
     rargs: tuple = (realm,) if rf else ()
     expense = {
         str(r['day']): float(r['credit'] or 0)
         for r in db.query(
             'SELECT day, COALESCE(SUM(credit),0) AS credit FROM usage_daily '
-            f'WHERE day >= ?{rf} GROUP BY day',
+            f'WHERE day >= ? AND {PLATFORM_SCOPE_SQL}{rf} GROUP BY day',
             (since,) + rargs,
         )
     }
@@ -903,13 +932,15 @@ def by_model(days: int = 30, realm: str | None = None,
         'COALESCE(SUM(credit),0) AS credit, '
         'COALESCE(SUM(cache_hit_tokens),0) AS cache_hit_tokens, '
         'COALESCE(SUM(cache_miss_tokens),0) AS cache_miss_tokens '
-        f'FROM usage_daily WHERE day >= ?{rf} GROUP BY ' + MODEL_BARE_SQL + ' ORDER BY SUM(prompt_tokens + completion_tokens) DESC',
+        f'FROM usage_daily WHERE day >= ? AND {PLATFORM_SCOPE_SQL}{rf} GROUP BY '
+        + MODEL_BARE_SQL + ' ORDER BY SUM(prompt_tokens + completion_tokens) DESC',
         args,
     )
     # 输出速率来自请求日志（issue #214）：与上面的用量表**同区间不同源**，
     # 所以只给「两边都有」的模型补字段；日志里完全没有的模型给 null（显示 —）。
     tmap = _throughput_by_model(days, realm)
-    cmap = cachemetrics.request_rates(db.query, _epoch_since(days), realm, 'model')
+    cmap = cachemetrics.request_rates(db.query, _epoch_since(days), realm, 'model',
+                                      platform='workbuddy')
     out = []
     for r in rows:
         name = r['name'] or '未知'
@@ -947,12 +978,15 @@ def by_key(days: int = 30, realm: str | None = None,
         'COALESCE(SUM(u.cache_hit_tokens),0) AS cache_hit_tokens, '
         'COALESCE(SUM(u.cache_miss_tokens),0) AS cache_miss_tokens '
         'FROM usage_daily u INNER JOIN api_keys k ON k.id = u.key_id '
-        f'WHERE u.day >= ?{rf} GROUP BY u.key_id ORDER BY SUM(u.prompt_tokens + u.completion_tokens) DESC',
+        f'WHERE u.day >= ? AND COALESCE(NULLIF(u.platform,\'\'),\'workbuddy\') '
+        f'= \'workbuddy\'{rf} '
+        'GROUP BY u.key_id ORDER BY SUM(u.prompt_tokens + u.completion_tokens) DESC',
         args,
     )
     # Deleted keys remain in totals and the ledger, not in the current-key list.
     tmap = _throughput_by_key(days, realm)
-    cmap = cachemetrics.request_rates(db.query, _epoch_since(days), realm, 'key')
+    cmap = cachemetrics.request_rates(db.query, _epoch_since(days), realm, 'key',
+                                      platform='workbuddy')
     return [
         {
             'key_id': int(r['key_id']),

@@ -107,6 +107,20 @@ sudo docker logs --tail 50 zhihui-trae
 
 改法：改 Rust 源码 → 建镜像 → 换容器。回滚镜像 `ghcr.io/smart-open/traeworkassistant:1.6.5` 仍在本地。
 
+### codearts2api（CodeArts 引擎）同样是独立项目，也已改两处
+
+| 项 | 内容 |
+|---|---|
+| 源码 | `/opt/codearts2api/src`（上游 clone + 下面两处补丁） |
+| 上游 | `HITZY2002/codearts2api`（MIT，Go） |
+| 镜像 | `codearts2api:local`（本机构建） |
+| 补丁记录 | `/opt/codearts2api/PATCHES.md` |
+
+1. **摘掉后台模型可用性探测**：`StartAvailabilityProber` 每 15 分钟对全部模型发真实最小请求，实测 25 分钟烧光 50 积分（真实调用反而失败）；可用性交给真实请求自然回写
+2. **积分耗尽单独归类**：`TM.00001050` 不再走 `NoteError`（不冷却账号），对外回 **429 `insufficient_quota`**，不再伪装成 `503 no_healthy_account`
+
+改法：改 Go 源码 → `docker build -t codearts2api:local .` → 换容器（命令见 `PATCHES.md`）。
+
 ---
 
 ## 六、部署
@@ -151,6 +165,8 @@ sudo /home/opsagent/deploy.sh --rollback-to /opt/workbuddy-manager/backup-deploy
 - **密钥白名单只认裸名**，不认 `-max` 后缀
 - **CodeArts 的 OAuth 回调写死 `127.0.0.1:7866`**（华为 portal 只认回环回调）。在本地无浏览器的服务器上授权，必须先 `ssh -L 7866:127.0.0.1:7866 orca-ops` 建隧道，否则 portal 下发的 `secret/code` 永远送不到容器，轮询会一直 pending
 - **codearts2api 必须监听 `:7866` 而不是 `127.0.0.1:7866`**：容器内绑回环时 `-p 127.0.0.1:7866:7866` 连不上（docker-proxy 打的是容器 IP），表现为 `curl: connection reset`
+- **CodeArts 的 `expires_at` 是 2 小时滚动的 STS 令牌**，不是积分/套餐到期：不能拿来算 `days_left`，否则摘要的「即将过期」永远 ≥1、仪表盘天天飘红（已修，`map_codearts_account` 显式 `days_left=None`）
+- **积分是按次真实消耗的**：单账号每日签到只给 50，探测/压测都能烧光。余额为 0 时调用回 429 `insufficient_quota`，**不是**账号故障（不要据此禁用/冷却）
 
 ---
 

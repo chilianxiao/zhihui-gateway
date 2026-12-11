@@ -682,7 +682,9 @@ async def fixed_model_catalog(request: Request, realm: str = Query(default=""),
     rt = _rt(request)
     plat = _platform(request)
     # 同 `fixed_models`：豆包的 /v1/models 是静态清单，不随账号池变化。
-    if plat != "doubaowork" and realm in ("cn", "global", "intl"):
+    # CodeArts 也没有 WorkBuddy 的 cn/global 双目录（`realm_scoped=False`），
+    # 用「该版本下没有账号」去拦它只会在 realm=global 时把清单误清空。
+    if plat not in ("doubaowork", "codearts") and realm in ("cn", "global", "intl"):
         # 该版本下没有账号时不该给出「这些模型可用」的假象：
         # Qoder / Trae 的 /v1/models 是按账号池整体返回的，不分版本。
         try:

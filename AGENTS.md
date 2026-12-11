@@ -16,6 +16,7 @@
     ↓  按平台路由 + 密钥校验 + 用量记账
     ├── workbuddy2api 容器   127.0.0.1:7863   WorkBuddy 账号池
     ├── zhihui-trae  容器   127.0.0.1:8080   Trae 账号池（aiwork 引擎，Rust）
+    ├── codearts2api 容器   127.0.0.1:7866   CodeArts 账号池（Go，华为云码道）
     └── Qoder / buddy-ai                     同管理器内的其它池
 ```
 
@@ -62,11 +63,13 @@ sudo docker logs --tail 50 zhihui-trae
 | 管理端 | 0.0.0.0:7864 | systemd `workbuddy-web`，静态页在 `web/out` |
 | workbuddy2api | 127.0.0.1:7863 | 容器 |
 | zhihui-trae (aiwork) | 127.0.0.1:8080 | 容器，管理令牌在 `engine/secrets/aiwork_admin_token` |
+| codearts2api | 127.0.0.1:7866 | 容器 `codearts2api`，源码在 `/opt/codearts2api`，密钥在 `engine/secrets/codearts_upstream_key` |
 
 **数据与凭据**（已 gitignore，绝不入库）：
 - `data/manager.db` — 主库（请求日志、密钥、用量）
-- `engine/secrets/` — aiwork admin token / api key / identity signing key
-- `engine/var/` — 运行时状态（qtg.db 等）
+- `engine/secrets/` — aiwork admin token / api key / identity signing key / codearts 上游 key
+- `engine/var/` — 运行时状态（qtg.db、各平台 `*_engine` 开关文件）
+- `/opt/codearts2api/auths/` — CodeArts 账号凭证（DPoP 私钥 + refresh token），由 codearts2api 容器写入
 
 ---
 
@@ -146,6 +149,8 @@ sudo /home/opsagent/deploy.sh --rollback-to /opt/workbuddy-manager/backup-deploy
 - **`usage_daily`/`usage_hourly` 原无 `platform` 列**，Trae 流量被算进 WorkBuddy。仪表盘两平台数字几乎相同就是这个原因
 - **Trae 的 Max 档是请求级字段** `is_max_mode:true`，不是模型名后缀。`qwen3.8-max` 是真模型名，归一化时**不要剥 `-max`**
 - **密钥白名单只认裸名**，不认 `-max` 后缀
+- **CodeArts 的 OAuth 回调写死 `127.0.0.1:7866`**（华为 portal 只认回环回调）。在本地无浏览器的服务器上授权，必须先 `ssh -L 7866:127.0.0.1:7866 orca-ops` 建隧道，否则 portal 下发的 `secret/code` 永远送不到容器，轮询会一直 pending
+- **codearts2api 必须监听 `:7866` 而不是 `127.0.0.1:7866`**：容器内绑回环时 `-p 127.0.0.1:7866:7866` 连不上（docker-proxy 打的是容器 IP），表现为 `curl: connection reset`
 
 ---
 

@@ -450,7 +450,12 @@ def map_codearts_account(raw: Dict[str, Any]) -> Account:
         credits_used=_f(raw.get("credits_used")),
         expires_at=expires_at,
         expires_iso=_iso(expires_at),
-        days_left=_days_left(expires_at),
+        # **刻意不算 days_left**：CodeArts 的 `expires_at` 是华为云 STS 临时凭证
+        # （约 2 小时滚动，上游 watchdog 提前 30 分钟自动续），不是「积分/套餐
+        # 到期」。算 days_left 会永远得到 0 → 摘要的「即将过期」永远 ≥1，
+        # 仪表盘天天飘红。真正决定账号存亡的是落盘的 refresh_token（带 DPoP
+        # 私钥绑定），那个上游不暴露到期时间，也不需要：它由续期链路自愈。
+        days_left=None,
         checked_today=checked_today,
         last_checkin=_iso(checked_at),
         # 上游把「默认模型」作为账号属性给出，这里如实透出。

@@ -853,7 +853,7 @@ async def _qtg_platform_route(request, call_next):
         and request.method in ("GET", "HEAD")
         and path.rstrip("/") == "/api/stats/by-key"
     )
-    if (platform in ("doubaowork", "trae") or _is_platform_matrix
+    if (platform in ("doubaowork", "trae", "codearts") or _is_platform_matrix
             or _is_historical_key_usage) and _qtg_should_route(path):
         try:
             # Identity resolution may wait on a file/SQLite lock. Keep that

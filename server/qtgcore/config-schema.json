@@ -671,6 +671,35 @@
       ],
       "default": "/opt/doubaowork2api/accounts"
     },
+    "QTG_CODEARTS_ENGINE": {
+      "type": "string",
+      "sensitive": false,
+      "consumers": [
+        "manager/server/qtgcore/config.py:codearts_engine"
+      ],
+      "default_expression": "_codearts_engine_default()",
+      "choices": [
+        "on",
+        "off"
+      ]
+    },
+    "QTG_CODEARTS_BASE": {
+      "type": "string",
+      "sensitive": false,
+      "consumers": [
+        "manager/server/qtgcore/config.py:codearts_base"
+      ],
+      "default": "http://127.0.0.1:7866",
+      "format": "http_url"
+    },
+    "QTG_CODEARTS_API_KEY_FILE": {
+      "type": "absolute_path",
+      "sensitive": true,
+      "consumers": [
+        "manager/server/qtgcore/config.py:codearts_api_key_file"
+      ],
+      "default": "/opt/workbuddy-manager/engine/secrets/codearts_upstream_key"
+    },
     "QTG_WB_ENGINE": {
       "type": "string",
       "sensitive": false,

@@ -42,8 +42,8 @@ def platform_for(request: Request | None, body: dict | None = None) -> str:
     if body and body.get('platform') is not None:
         values.append(body['platform'])
     if any(not isinstance(v, str) or v.strip().lower() not in
-           ('workbuddy', 'qoder', 'trae', 'doubaowork') for v in values):
-        _deny(400, '授权平台无效，请重新选择 WorkBuddy、Qoder、Trae 或豆包工作')
+           ('workbuddy', 'qoder', 'trae', 'doubaowork', 'codearts') for v in values):
+        _deny(400, '授权平台无效，请重新选择 WorkBuddy、Trae、豆包工作或 CodeArts')
     normalized = {v.strip().lower() for v in values}
     if len(normalized) > 1:
         _deny(400, '授权平台参数不一致，请刷新页面后重试')
@@ -92,7 +92,7 @@ async def _adapter(request, platform):
     # Runtime 上的属性名与平台名不总相同：workbuddy 挂在 `wb`，豆包工作挂在
     # `dbw`。直接 getattr(rt, platform) 会返回 None，然后被误报成「未配置」
     # —— 那是把「我们没接上」说成「部署没配」，排障会走错方向。
-    _ATTR = {'workbuddy': 'wb', 'doubaowork': 'dbw'}
+    _ATTR = {'workbuddy': 'wb', 'doubaowork': 'dbw', 'codearts': 'ca'}
     adapter = getattr(rt, _ATTR.get(platform, platform), None)
     if adapter is None:
         _deny(503, '当前平台的授权服务未配置')
@@ -231,7 +231,8 @@ async def start(request, user, platform, realm, upstream_id, body):
     if platform == 'trae' and realm == 'global':
         _deny(409, '当前 Trae 引擎仅支持国内版授权；国际版尚未接入，不会跳转 WorkBuddy')
     adapter = await _adapter(request, platform)
-    if not callable(getattr(adapter, 'oauth_start' if platform == 'qoder' else 'oauth_login_url', None)):
+    if not callable(getattr(adapter, 'oauth_start' if platform in ('qoder', 'codearts')
+                            else 'oauth_login_url', None)):
         _deny(409, '当前平台引擎尚未提供该授权方式，请使用已支持的账号导入方式')
     security.authorization_owner(user)
     now = int(time.time())
@@ -265,6 +266,17 @@ async def start(request, user, platform, realm, upstream_id, body):
             engine_state = out.get('state')
             if not isinstance(engine_state, str) or not 1 <= len(engine_state) <= 256:
                 _deny(502, 'Qoder 未返回有效授权会话')
+        elif platform == 'codearts':
+            # CodeArts 的授权链接由上游 codearts2api 生成（它持有 PKCE/DPoP
+            # 私钥），这里只校验「是华为云 portal 的 authorize 入口」+「有会话 id」。
+            # 不能套 Trae 那套 login_trace_id / redirect_uri 校验 —— 参数名不同，
+            # 硬套只会把一条合法链接判成异常。
+            out = await adapter.oauth_start('cn')
+            auth_url = out.get('authUrl')
+            _url(auth_url, 'codearts.huaweicloud.com', '/portal/authorize')
+            engine_state = out.get('state')
+            if not isinstance(engine_state, str) or not 1 <= len(engine_state) <= 128:
+                _deny(502, 'CodeArts 未返回有效授权会话')
         else:
             out = await adapter.oauth_login_url()
             # 适配器可以明确声明「本平台没有 OAuth 流程」（豆包工作用 Cookie
@@ -422,15 +434,25 @@ async def poll(request, user, platform, realm, state, upstream_id):
         status = out.get('status')
         if status == 'ok':
             account = out.get('account') or {}
-            expected = 'intl' if session['realm'] == 'global' else 'cn'
-            if not isinstance(account, dict) or not account.get('uid') or account.get('realm') != expected:
-                _deny(502, 'Qoder 授权入池返回与当前版本不一致，请核对账号列表')
+            if platform == 'codearts':
+                # CodeArts 没有 WorkBuddy 的 cn/global 目录，不校验 realm；
+                # 但 uid 必须存在——没有 uid 的「成功」是契约破坏，不能当成功。
+                if not isinstance(account, dict) or not account.get('uid'):
+                    _deny(502, 'CodeArts 授权入池返回无效账号，请核对账号列表')
+            else:
+                expected = 'intl' if session['realm'] == 'global' else 'cn'
+                if not isinstance(account, dict) or not account.get('uid') or account.get('realm') != expected:
+                    _deny(502, 'Qoder 授权入池返回与当前版本不一致，请核对账号列表')
             result = _result(session, 'success', uid=str(account['uid']),
                              nickname=str(account.get('nickname') or ''))
         elif status in ('pending', 'waiting'):
             result = _result(session, 'waiting')
         elif status in ('expired', 'unknown'):
             result = _result(session, 'expired' if status == 'expired' else 'invalid')
+        elif status == 'error':
+            # 上游明确失败时把原因带出来（例如授权被拒、会话过期），
+            # 不要伪装成「查询失败，稍后重试」——那会让人反复重试一个死流程。
+            _deny(502, str(out.get('message') or 'CodeArts 授权未通过，请重新发起'))
         else:
             _deny(502, 'Qoder 授权查询失败，请稍后重试；未将上游错误当成成功')
         with db.transaction():

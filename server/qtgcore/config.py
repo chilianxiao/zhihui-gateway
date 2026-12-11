@@ -106,6 +106,20 @@ def _doubaowork_engine_default() -> str:
                         ("off", "on"), "off")
 
 
+def _codearts_engine_default() -> str:
+    """CodeArts 开关：QTG_CODEARTS_ENGINE > var/codearts_engine > on。
+
+    与 wb/qoder/trae/豆包工作同构：必须走 `_file_switch`，否则文档里的
+    回滚方式（`echo off > var/codearts_engine` + 重启）是空操作。
+
+    默认 **on** 与豆包工作（off）不同：豆包工作接进来时引擎还没部署，
+    而 CodeArts 的 codearts2api 容器是随本次接入一起上线的，默认可用；
+    真要摘掉时写 `off` 立刻生效。
+    """
+    return _file_switch("/opt/workbuddy-manager/engine/var/codearts_engine",
+                        ("off", "on"), "on")
+
+
 def _engine_default() -> str:
     """qoder 数据面引擎默认值：QTG_QODER_ENGINE > /opt/workbuddy-manager/engine/var/qoder_engine > **off**。
 
@@ -193,6 +207,16 @@ class Settings:
     # 只存在这里 —— `/admin/accounts` 的 `public_dict()` 是脱敏的，不返回 cookie。
     # qtg 与上游同机部署，签到模块直接读这些文件（见 adapters/doubao_checkin.py）。
     doubaowork_accounts_dir: str = "/opt/doubaowork2api/accounts"
+
+    # ---- CodeArts（第五平台）----
+    # 对接 codearts2api（Go 反代引擎，默认 127.0.0.1:7866）。
+    # 同样把「引擎是否挂载」交给开关文件：`off` 时 runtime 不创建适配器，
+    # 聚合与数据面都按「平台不存在」处理。
+    codearts_engine: str = "on"
+    codearts_base: str = "http://127.0.0.1:7866"
+    # 上游自己的数据面 API Key（`CA2A_API_KEY`）。数据面直连与适配器共用
+    # 这一份文件 —— 两处口径必须一致，否则「面板能看、请求却 401」。
+    codearts_api_key_file: str = "/opt/workbuddy-manager/engine/secrets/codearts_upstream_key"
 
     # ---- 上游访问策略 ----
     upstream_timeout_sec: float = 20.0
@@ -340,6 +364,12 @@ def load_settings() -> Settings:
         # 缺目录时适配器的 checkin() 会明确报「读不到账号凭证」。
         doubaowork_accounts_dir=_env_str(
             "doubaowork_accounts_dir", "/opt/doubaowork2api/accounts"),
+        codearts_engine=(_env_str("codearts_engine", "") or _codearts_engine_default() or "on").strip().lower(),
+        codearts_base=_env_str("codearts_base", "http://127.0.0.1:7866"),
+        codearts_api_key_file=_abs(
+            "codearts_api_key_file",
+            "/opt/workbuddy-manager/engine/secrets/codearts_upstream_key",
+        ),
         trae_base=_env_str("trae_base", "http://127.0.0.1:8792"),
         trae_token_file=_abs("trae_token_file", "/opt/trae-work/secrets/admin_token"),
         trae_data_dir=_abs("trae_data_dir", "/opt/trae-work"),

@@ -13,8 +13,9 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import metrics
-from .adapters import (DoubaoWorkAdapter, Qoder2Adapter, QoderAdapter,
-                       Trae2Adapter, TraeAdapter, WorkBuddyAdapter)
+from .adapters import (CodeArtsAdapter, DoubaoWorkAdapter, Qoder2Adapter,
+                       QoderAdapter, Trae2Adapter, TraeAdapter,
+                       WorkBuddyAdapter)
 from .audit import AuditLog
 from .cache import cache
 from .config import Settings
@@ -61,6 +62,11 @@ class Runtime:
         # 默认 off —— 新增平台不得改变现网行为，`doubaowork_engine=on` 才挂载。
         self.dbw = (DoubaoWorkAdapter(settings)
                     if (settings.doubaowork_engine or "off") == "on" else None)
+        # CodeArts（第五平台）：对接 codearts2api（Go 反代，127.0.0.1:7866）。
+        # 默认 on —— 它的上游容器随本次接入一起部署；`codearts_engine=off`
+        # （或写开关文件）会把它从聚合与健康探针里摘掉。
+        self.ca = (CodeArtsAdapter(settings)
+                   if (settings.codearts_engine or "on") == "on" else None)
         self.audit = AuditLog(settings.audit_path)
         self.store = Store(settings.db_path)
         self.credentials = CredentialStore(
@@ -99,18 +105,21 @@ class Runtime:
             await self.wb.start()
         if self.dbw is not None:
             await self.dbw.start()
+        if self.ca is not None:
+            await self.ca.start()
         log.info(
             # 2026-10-27 审计修正：此前 trae 位置打的是 settings.trae_base（BFF 的
             # 默认值 127.0.0.1:8792，该服务已不存在），而实际生效的是
             # trae_engine 开关选中的 adapter（当前 aiwork → 127.0.0.1:8080）。
             # 日志与事实不符会把排障引向错误方向，这里改成打印 adapter 自己的地址。
-            "qtg 启动：qoder=%s(%s) trae=%s(%s) wb=%s dbw=%s data=%s",
+            "qtg 启动：qoder=%s(%s) trae=%s(%s) wb=%s dbw=%s ca=%s data=%s",
             (self.qoder.name if self.qoder else "off"),
             (getattr(self.qoder, "base_url", "-") if self.qoder else "-"),
             self.trae.name,
             getattr(self.trae, "base_url", "?"),
             (self.wb.name if self.wb else "off"),
             (self.dbw.name if self.dbw else "off"),
+            (self.ca.name if self.ca else "off"),
             self.settings.data_dir,
         )
 
@@ -122,6 +131,8 @@ class Runtime:
             await self.wb.close()
         if self.dbw is not None:
             await self.dbw.close()
+        if self.ca is not None:
+            await self.ca.close()
         cache.invalidate()
         log.info("qtg 停止")
 
@@ -139,12 +150,14 @@ class Runtime:
         # health_snapshot（未绑定方法），直接 `self.dbw` 会 AttributeError。
         # 与 service.py 的 `getattr(rt, 'dbw', None)` 同口径。
         _dbw = getattr(self, 'dbw', None)
+        # CodeArts 同样可为 None（`codearts_engine=off`），口径与 dbw 一致。
+        _ca = getattr(self, 'ca', None)
         # qoder 可为 None（`qoder_engine=off`）：不能直接放进待探测列表，
         # 否则 `probe(None)` 会 AttributeError。与下面 wb/dbw 同口径。
         _qoder = getattr(self, 'qoder', None)
         adapters = ([_qoder] if _qoder is not None else []) + [self.trae] + (
             [self.wb] if getattr(self, 'wb', None) is not None else []
-        ) + ([_dbw] if _dbw is not None else [])
+        ) + ([_dbw] if _dbw is not None else []) + ([_ca] if _ca is not None else [])
         return list(await asyncio.gather(*(probe(adapter) for adapter in adapters)))
 
     def record_audit(self, **kwargs) -> dict:

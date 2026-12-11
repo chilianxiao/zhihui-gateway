@@ -75,6 +75,31 @@ def _iso(epoch: Any) -> Optional[str]:
     return dt.datetime.fromtimestamp(ts, TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def _iso_epoch(value: Any) -> Optional[int]:
+    """把上游给的 RFC3339（或已是 epoch 秒）统一成 epoch 秒。
+
+    上游（codearts2api）用 Go 的 `time.RFC3339` 输出，形如
+    `2026-12-25T10:00:00+08:00`；也接受带 `Z` 与纯数字两种形态。
+    解析不出来就返回 None —— 不猜一个「看起来合理」的时间。
+    """
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.isdigit():
+        return int(raw) if int(raw) > 0 else None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp())
+
+
 def _days_left(epoch: Any) -> Optional[int]:
     try:
         ts = float(epoch)
@@ -381,6 +406,65 @@ def map_doubaowork_account(raw: Dict[str, Any]) -> Account:
     )
 
 
+def map_codearts_account(raw: Dict[str, Any]) -> Account:
+    """CodeArts 账号（codearts2api 的 `Pool.List()`）。
+
+    这个上游给的是**真实**的积分与 token 快照（`credits_stat` 来自上游
+    statistics 接口），所以与豆包工作不同，这里不写「不提供额度」。
+    拿不到时上游给 `credits_err`，原样带进 `note`，不补 0 当「余额为零」。
+    """
+    uid = str(raw.get("uid") or "")
+    disabled = bool(raw.get("disabled"))
+    cooling = bool(raw.get("cooling"))
+    credits_remain = _f(raw.get("credits_remain"))
+    if disabled:
+        state = "disabled"
+    elif cooling:
+        state = "cooling"
+    elif raw.get("credits_stale"):
+        state = "unknown"
+    elif credits_remain <= 0:
+        state = "low"
+    else:
+        state = "ready"
+
+    expires_at = _iso_epoch(raw.get("expires_at"))
+    checkin = raw.get("checkin") if isinstance(raw.get("checkin"), dict) else {}
+    checked_at = _iso_epoch(checkin.get("checked_at"))
+    checked_today = bool(
+        checked_at and dt.datetime.fromtimestamp(checked_at, TZ).date()
+        == dt.datetime.now(TZ).date())
+
+    note = str(raw.get("credits_err") or raw.get("reason") or "").strip()
+    return Account(
+        platform="codearts",
+        uid=uid,
+        name=str(raw.get("nickname") or raw.get("user_name") or raw.get("name")
+                 or uid)[:64],
+        # CodeArts 没有 WorkBuddy 的国内/国际双目录，留空表示「不适用」。
+        realm="",
+        enabled=not disabled,
+        state=state,  # type: ignore[arg-type]
+        credits_remain=credits_remain,
+        credits_total=_f(raw.get("credits_total")),
+        credits_used=_f(raw.get("credits_used")),
+        expires_at=expires_at,
+        expires_iso=_iso(expires_at),
+        days_left=_days_left(expires_at),
+        checked_today=checked_today,
+        last_checkin=_iso(checked_at),
+        # 上游把「默认模型」作为账号属性给出，这里如实透出。
+        plan=str(raw.get("default_model") or "")[:64],
+        in_flight=_i(raw.get("active_concurrent")),
+        in_flight_cap=_i(raw.get("max_concurrent")) or None,
+        group=None,
+        in_cooldown=cooling,
+        cooldown_until=str(raw.get("until") or "") or None,
+        errors=_i(raw.get("err_count")),
+        note=note[:160],
+    )
+
+
 def summarize(accounts: Iterable[Account]) -> AccountSummary:
     rows = list(accounts)
     s = AccountSummary(total=len(rows))
@@ -424,6 +508,11 @@ class Aggregate:
         self.doubaowork_raw: Dict[str, Any] = {}
         self.doubaowork_usage: Dict[str, Any] = {}
         self.doubaowork_settings: Dict[str, Any] = {}
+        # CodeArts（第五平台，只读合并 + 受控写入）
+        self.codearts_accounts: List[Account] = []
+        self.codearts_raw: Dict[str, Any] = {}
+        self.codearts_usage: Dict[str, Any] = {}
+        self.codearts_settings: Dict[str, Any] = {}
         self.health: List[HealthStatus] = []
         self.errors: List[str] = []
 
@@ -459,7 +548,7 @@ async def build_aggregate(rt: Any, *, force: bool = False,
         days = max(1,min(90,int(usage_days)))
         errs = agg.errors
         selected=getattr(scope,'platform','all') if scope is not None else 'all'
-        if selected not in ('all','qoder','trae','workbuddy','doubaowork'):
+        if selected not in ('all','qoder','trae','workbuddy','doubaowork','codearts'):
             raise UpstreamError('invalid aggregate platform scope')
         need_q=selected in ('all','qoder') and q is not None
         need_t=selected in ('all','trae')
@@ -467,6 +556,8 @@ async def build_aggregate(rt: Any, *, force: bool = False,
         need_w=selected in ('all','workbuddy') and w is not None
         d=getattr(rt,'dbw',None)
         need_d=selected in ('all','doubaowork') and d is not None
+        c=getattr(rt,'ca',None)
+        need_c=selected in ('all','codearts') and c is not None
         async def skipped():return {}
         results = await asyncio.gather(
             (_safe(q.accounts(), {}, errs, "qoder.accounts") if need_q else skipped()),
@@ -487,6 +578,10 @@ async def build_aggregate(rt: Any, *, force: bool = False,
             (_safe(d.usage(days), {}, errs, "doubaowork.usage") if need_d else skipped()),
             (_safe(d.settings(), {}, errs, "doubaowork.settings") if need_d else skipped()),
             (_safe(d.health(), {}, None, "") if need_d else skipped()),
+            (_safe(c.overview(), {}, errs, "codearts.overview") if need_c else skipped()),
+            (_safe(c.usage(days), {}, errs, "codearts.usage") if need_c else skipped()),
+            (_safe(c.settings(), {}, errs, "codearts.settings") if need_c else skipped()),
+            (_safe(c.health(), {}, None, "") if need_c else skipped()),
             return_exceptions=False,
         )
         (
@@ -503,7 +598,9 @@ async def build_aggregate(rt: Any, *, force: bool = False,
         ) = results[:10]
         agg.wb_raw,agg.wb_usage,agg.wb_settings,wh=results[10:14]
         (agg.doubaowork_raw, agg.doubaowork_usage,
-         agg.doubaowork_settings, dh) = results[14:]
+         agg.doubaowork_settings, dh) = results[14:18]
+        (agg.codearts_raw, agg.codearts_usage,
+         agg.codearts_settings, ch) = results[18:22]
 
         for raw in (agg.qoder_raw.get("accounts") or []):
             agg.qoder_accounts.append(map_qoder_account(raw))
@@ -516,12 +613,16 @@ async def build_aggregate(rt: Any, *, force: bool = False,
         if need_d:
             for raw in (agg.doubaowork_raw.get("accounts") or []):
                 agg.doubaowork_accounts.append(map_doubaowork_account(raw))
+        if need_c:
+            for raw in (agg.codearts_raw.get("accounts") or []):
+                agg.codearts_accounts.append(map_codearts_account(raw))
 
         # 所有上游都不可达时明确失败，绝不返回「全 0 的健康面板」
         q_up = bool((qh or {}).get("up"))
         t_up = bool((th or {}).get("up"))
         d_up = bool((dh or {}).get("up"))
-        if not q_up and not t_up and not (wh or {}).get("up") and not d_up:
+        c_up = bool((ch or {}).get("up"))
+        if not q_up and not t_up and not (wh or {}).get("up") and not d_up and not c_up:
             detail = "; ".join(agg.errors[:3]) or "所有上游控制面均不可达"
             raise UpstreamError(f"上游控制面不可用：{detail}")
 
@@ -530,7 +631,7 @@ async def build_aggregate(rt: Any, *, force: bool = False,
         agg.health=[]
         for platform,adapter,health,needed in (
                 ('qoder',q,qh,need_q),('trae',t,th,need_t),('workbuddy',w,wh,need_w),
-                ('doubaowork',d,dh,need_d)):
+                ('doubaowork',d,dh,need_d),('codearts',c,ch,need_c)):
             if needed:
                 fallback=getattr(rt.settings,'wb_api_base' if platform=='workbuddy' else platform+'_base','')
                 agg.health.append(HealthStatus(
@@ -588,7 +689,8 @@ async def build_pool_snapshot(rt: Any, platform: str, *, force: bool = False) ->
             raise UpstreamError('当前平台账号列表暂不可用')
         mapper, field = {'qoder': (map_qoder_account, 'qoder'), 'trae': (map_trae_account, 'trae'),
                          'workbuddy': (map_wb_account, 'wb'),
-                         'doubaowork': (map_doubaowork_account, 'doubaowork')}[platform]
+                         'doubaowork': (map_doubaowork_account, 'doubaowork'),
+                         'codearts': (map_codearts_account, 'codearts')}[platform]
         setattr(agg, field + '_raw', raw)
         if any(not isinstance(row, dict) for row in raw['accounts']):
             raise UpstreamError('当前平台账号列表格式无效')
@@ -626,7 +728,8 @@ def all_accounts(agg: Aggregate) -> List[Account]:
     """全平台账号合集。所有「全量」语义的调用点都走这里，
     避免每加一个平台都要全局搜 `qoder + trae`。"""
     return (list(agg.qoder_accounts) + list(agg.trae_accounts)
-            + list(agg.wb_accounts) + list(agg.doubaowork_accounts))
+            + list(agg.wb_accounts) + list(agg.doubaowork_accounts)
+            + list(agg.codearts_accounts))
 
 
 def accounts_payload(agg: Aggregate) -> AccountsResponse:
@@ -636,14 +739,17 @@ def accounts_payload(agg: Aggregate) -> AccountsResponse:
         trae=agg.trae_accounts,
         workbuddy=agg.wb_accounts,
         doubaowork=agg.doubaowork_accounts,
+        codearts=agg.codearts_accounts,
         summary={
             "qoder": summarize(agg.qoder_accounts),
             "trae": summarize(agg.trae_accounts),
             "workbuddy": summarize(agg.wb_accounts),
             "doubaowork": summarize(agg.doubaowork_accounts),
+            "codearts": summarize(agg.codearts_accounts),
             "all": summarize(
                 agg.qoder_accounts + agg.trae_accounts
-                + agg.wb_accounts + agg.doubaowork_accounts),
+                + agg.wb_accounts + agg.doubaowork_accounts
+                + agg.codearts_accounts),
         },
     )
 
@@ -807,16 +913,30 @@ def usage_payload(agg: Aggregate, days: int = 14) -> UsageResponse:
     _dw = agg.doubaowork_usage or {}
     _dw_unsupported = [str(x) for x in (_dw.get("unsupported") or [])]
     _dw_note = str(_dw.get("note") or "")
+    # CodeArts 同理：上游没有按天用量端点，空列表 + 明确原因。
+    _ca = agg.codearts_usage or {}
+    _ca_unsupported = [str(x) for x in (_ca.get("unsupported") or [])]
+    _ca_note = str(_ca.get("note") or "")
+    unsupported = {}
+    notes = {}
+    if _dw_unsupported:
+        unsupported["doubaowork"] = _dw_unsupported
+    if _dw_note:
+        notes["doubaowork"] = _dw_note
+    if _ca_unsupported:
+        unsupported["codearts"] = _ca_unsupported
+    if _ca_note:
+        notes["codearts"] = _ca_note
     return UsageResponse(
         generated_at=now_iso(),
         days=days,
         points={"qoder": q_points, "trae": t_points, "workbuddy": w_points,
-                "doubaowork": []},
+                "doubaowork": [], "codearts": []},
         by_model=by_model,
         credits=credits,
         totals=totals,
-        unsupported={"doubaowork": _dw_unsupported} if _dw_unsupported else {},
-        notes={"doubaowork": _dw_note} if _dw_note else {},
+        unsupported=unsupported,
+        notes=notes,
     )
 
 
@@ -887,11 +1007,13 @@ def overview_payload(agg: Aggregate, systemd_timers: List[str], random_state: Di
     health = health_payload(agg)
 
     all_accts = (accounts.qoder + accounts.trae
-                 + accounts.workbuddy + accounts.doubaowork)
+                 + accounts.workbuddy + accounts.doubaowork
+                 + accounts.codearts)
     summary = summarize(all_accts)
     q_credits = summarize(accounts.qoder).credits
     t_credits = summarize(accounts.trae).credits
     w_credits = summarize(accounts.workbuddy).credits
+    c_credits = summarize(accounts.codearts).credits
     valid = summary.ready
     stats = [
         StatCard(
@@ -901,7 +1023,8 @@ def overview_payload(agg: Aggregate, systemd_timers: List[str], random_state: Di
             sub=f"Qoder {len(accounts.qoder)} · Trae {len(accounts.trae)}"
                 f" · WB {len(accounts.workbuddy)}"
                 # 只有真的有豆包工作账号时才显示这一节，避免默认多一个 "· 豆包 0"。
-                + (f" · 豆包 {len(accounts.doubaowork)}" if accounts.doubaowork else ""),
+                + (f" · 豆包 {len(accounts.doubaowork)}" if accounts.doubaowork else "")
+                + (f" · CodeArts {len(accounts.codearts)}" if accounts.codearts else ""),
         ),
         StatCard(
             key="ready",
@@ -920,12 +1043,14 @@ def overview_payload(agg: Aggregate, systemd_timers: List[str], random_state: Di
         StatCard(
             key="credits",
             label="积分余额",
-            value=_fmt_num(q_credits + t_credits + w_credits),
+            value=_fmt_num(q_credits + t_credits + w_credits + c_credits),
             sub=(f"Qoder {_fmt_num(q_credits)} · Trae {_fmt_num(t_credits)}"
                  f" · WB {_fmt_num(w_credits)}"
                  # 豆包工作上游不返回额度。显式说明，否则用户会以为上面
                  # 这个合计已经把它的余量算进去了（而它对合计的贡献恒为 0）。
-                 + (" · 豆包 上游不提供额度" if accounts.doubaowork else "")),
+                 + (" · 豆包 上游不提供额度" if accounts.doubaowork else "")
+                 # CodeArts 有真实额度，直接进合计，不需要说明。
+                 + (f" · CodeArts {_fmt_num(c_credits)}" if accounts.codearts else "")),
             tone="bad" if summary.low else "",
         ),
         StatCard(

@@ -90,7 +90,7 @@ class KeyIn(KeyLimitsModel):
     # 版本归属：'' = 不限制（存量密钥的形态）。非 cn/global 的值由
     # keysvc._norm_realm 归一化成 ''——不报错，免得旧前端（不带该字段）被拒。
     realm: str = Field(default='', max_length=16)
-    platforms: list[Literal['workbuddy', 'qoder', 'trae', 'doubaowork']] | None = None
+    platforms: list[Literal['workbuddy', 'qoder', 'trae', 'doubaowork', 'codearts']] | None = None
 
 
 class KeyPatch(KeyLimitsModel):
@@ -108,7 +108,7 @@ class KeyPatch(KeyLimitsModel):
     daily_credit_quota: float | None = Field(default=None, ge=0, le=9_000_000_000_000, allow_inf_nan=False)
     assigned_to: str | None = Field(default=None, max_length=32)
     realm: str | None = None
-    platforms: list[Literal['workbuddy', 'qoder', 'trae', 'doubaowork']] | None = None
+    platforms: list[Literal['workbuddy', 'qoder', 'trae', 'doubaowork', 'codearts']] | None = None
 
     @field_validator('platforms')
     @classmethod
@@ -198,18 +198,28 @@ def check_models(body: WhitelistCheckIn,
 
     platforms = {str(p).strip().lower() for p in body.platforms if str(p).strip()}
 
-    # 只带 Trae：判据只有 Trae 上游清单，不该拿 WorkBuddy 目录去判（必是假警报）。
-    if 'trae' in platforms and 'workbuddy' not in platforms:
-        known_trae = _platform_known_ids('trae')
-        if known_trae is None:
+    # 直连上游（passthrough）的平台各有一份自己的清单。这里不再写死 trae：
+    # 新增平台只要在 `_THREEWAY_SPEC` 里有上游，就自动参与「已知模型」判定，
+    # 否则它专有的模型名会被误报成拼错（issue #46 的同一类假警报）。
+    direct = [p for p in ('trae', 'codearts') if p in platforms]
+    if direct and 'workbuddy' not in platforms:
+        # 只勾了直连平台：判据只有这些上游的清单，不该拿 WorkBuddy 目录去判。
+        known_direct: set[str] = set()
+        missing: list[str] = []
+        for name in direct or []:
+            ids = _platform_known_ids(name)
+            if ids is None:
+                missing.append(name)
+                continue
+            known_direct |= {keysvc._strip_realm_prefix(x).strip() for x in ids}
+        if missing:
             return {'checked': False, 'unknown': [],
-                    'reason': '暂时读不到 Trae 模型清单，稍后再试'}
+                    'reason': f"暂时读不到 {', '.join(missing)} 的模型清单，稍后再试"}
         aliases = {keysvc._strip_realm_prefix(str(a)).strip()
                    for a in modelmap.aliases(db.get_setting('model_map', {}) or {})}
-        known_norm = {keysvc._strip_realm_prefix(x).strip() for x in known_trae}
         unknown = [n for n in names
                    if n not in aliases
-                   and keysvc._strip_realm_prefix(n).strip() not in known_norm]
+                   and keysvc._strip_realm_prefix(n).strip() not in known_direct]
         return {'checked': True, 'unknown': unknown}
 
     # 两个版本的清单**分别取、分别判**（见 docstring 里的假警报说明）
@@ -223,11 +233,11 @@ def check_models(body: WhitelistCheckIn,
     # 只认真实别名：兜底那条（`*`）不是模型名，不该被当成"用户写的白名单项是对的"。
     aliases = modelmap.aliases(db.get_setting('model_map', {}) or {})
     unknown = keysvc.unknown_whitelist_entries(names, known_by_realm, aliases)
-    # 同时勾了 Trae：Trae 上游有的名字也算已知（只减误报，不放宽 WorkBuddy 判定）。
-    if 'trae' in platforms:
-        known_trae = _platform_known_ids('trae')
-        if known_trae is not None:
-            known_norm = {keysvc._strip_realm_prefix(x).strip() for x in known_trae}
+    # 同时勾了直连平台：它们上游有的名字也算已知（只减误报，不放宽 WorkBuddy 判定）。
+    for name in direct:
+        known_direct = _platform_known_ids(name)
+        if known_direct is not None:
+            known_norm = {keysvc._strip_realm_prefix(x).strip() for x in known_direct}
             unknown = [n for n in unknown
                        if keysvc._strip_realm_prefix(n).strip() not in known_norm]
     return {'checked': True, 'unknown': unknown}

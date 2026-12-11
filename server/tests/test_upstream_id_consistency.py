@@ -63,11 +63,13 @@ class UpstreamIdConsistencyTests(unittest.TestCase):
             trae_accounts: list = ['trae-acc']
             wb_accounts: list = ['wb-acc']
             doubaowork_accounts: list = ['dbw-acc']
+            codearts_accounts: list = ['ca-acc']
 
         # 聚合对象上的属性名与平台 id 不同名（workbuddy → wb_accounts），
         # 这里显式映射一次，避免测试自己按名字猜。
         _ATTR = {'workbuddy': 'wb_accounts', 'trae': 'trae_accounts',
-                 'doubaowork': 'doubaowork_accounts'}
+                 'doubaowork': 'doubaowork_accounts',
+                 'codearts': 'codearts_accounts'}
         agg = _Agg()
         for plat, uid in cf._UPID.items():
             rows = cf._rows_of(agg, uid)
@@ -81,11 +83,13 @@ class UpstreamIdConsistencyTests(unittest.TestCase):
             trae_accounts: list = ['t']
             wb_accounts: list = ['w']
             doubaowork_accounts: list = ['d']
+            codearts_accounts: list = ['c']
 
         rows = cf._rows_of(_Agg(), None)
         self.assertIn('t', rows)
         self.assertIn('w', rows)
         self.assertIn('d', rows)
+        self.assertIn('c', rows)
 
 
 class PlatformToggleOrderTests(unittest.TestCase):

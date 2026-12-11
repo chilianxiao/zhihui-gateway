@@ -49,6 +49,7 @@ _PLATFORM_LABEL = {
     "workbuddy": "WorkBuddy",
     "trae": "Trae",
     "doubaowork": "豆包工作",
+    "codearts": "CodeArts",
     "qoder": "Qoder",
 }
 

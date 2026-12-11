@@ -59,6 +59,19 @@ PLATFORM_SPEC: dict[str, PlatformSpec] = {
         name='doubaowork', enabled=False, adapter='dbw', passthrough=True,
         realm_scoped=False, quota_4xx=True, auth_mode='poll',
         qr_self_driven=True, display='Doubao Work'),
+    # 2026-12-11：第五平台 CodeArts（华为云码道）。上游是 codearts2api
+    # （Go 反代，默认 127.0.0.1:7866），自己管账号池与 DPoP/STS 续期。
+    #   · passthrough=True：数据面直连，密钥来自 `_THREEWAY_SPEC`；
+    #   · auth_mode='poll'：授权是「浏览器登录 + 上游轮询 ticket」，
+    #     不像 Trae 那样由浏览器回跳把 code 送给本进程；
+    #   · oauth_session=True：有授权会话台账，要防重复发起；
+    #   · realm_scoped=False：CodeArts 没有 WorkBuddy 的 cn/global 两套目录；
+    #   · billing='none'：上游 usage 不带 credit，只记 token 不扣额度。
+    'codearts': PlatformSpec(
+        name='codearts', enabled=True, default_grant=False,
+        adapter='ca', passthrough=True, realm_scoped=False, quota_4xx=True,
+        auth_mode='poll', oauth_session=True, stats_scope=False,
+        billing='none', display='CodeArts'),
 }
 
 

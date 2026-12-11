@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
-Platform = Literal["qoder", "trae", "workbuddy", "doubaowork"]
+Platform = Literal["qoder", "trae", "workbuddy", "doubaowork", "codearts"]
 AccountState = Literal["ready", "cooling", "disabled", "low", "expired", "unknown"]
 
 
@@ -59,6 +59,8 @@ class AccountsResponse(BaseModel):
     # 第四平台：豆包工作。默认空列表，而不是 None —— 前端按「无账号」渲染，
     # 不需要为「未启用」再写一条分支。
     doubaowork: List[Account] = Field(default_factory=list)
+    # 第五平台：CodeArts（华为云码道）。同上，默认空列表而不是 None。
+    codearts: List[Account] = Field(default_factory=list)
     summary: Dict[str, AccountSummary] = Field(default_factory=dict)
 
 

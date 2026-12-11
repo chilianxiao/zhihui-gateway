@@ -51,13 +51,21 @@ WINDOWS = {"trae": ((9, 5), (20, 55)), "qoder": ((10, 5), (20, 55)),
            # 起点定在 11:10：即使当天最晚（11:34），后面的重试
            # （RETRY_AFTER=300s × 最多 6 次）也能覆盖到；再早只会增加无谓的
            # 未开放回合。上限 22:00 与其他平台一致。
-           "doubaowork": ((11, 10), (22, 0))}
+           "doubaowork": ((11, 10), (22, 0)),
+           # CodeArts：上游 codearts2api 自己带 `credits_auto_claim` 与
+           # watchdog（每 30 分钟一轮），签到由它负责；qtg 侧不重复排期，
+           # 但仍保留窗口键 —— 否则历史 state 里一旦出现该平台名，`_load()`
+           # 会因「name 不在 WINDOWS」判状态损坏、整个调度器起不来。
+           "codearts": ((11, 10), (22, 0))}
 
 #: 2026-11-22：这两个平台已不在营（qoder 官方停止每日免费积分并已从网关移除；
 #: doubaowork 引擎关闭）。**刻意保留在 `WINDOWS` 里**：历史 state 文件里还有
 #: 它们的 targets / uncertain，从 WINDOWS 删键会让状态校验直接抛错、调度器起不来。
 #: 真正的停用靠下面两处过滤 —— 不排新目标、不重试旧的 uncertain。
-DISABLED = frozenset({'qoder', 'doubaowork'})
+#:
+#: 2026-12-11：CodeArts 加入 DISABLED —— 它的签到由上游 codearts2api 的
+#: watchdog（auto_claim）负责，qtg 再排一次是重复领取。
+DISABLED = frozenset({'qoder', 'doubaowork', 'codearts'})
 FALLBACK_HOUR = 21
 RETRY_AFTER = 300
 MAX_ATTEMPTS = 6

@@ -46,11 +46,16 @@ _THREEWAY_SPEC = {
     # 密钥是**上游自己的** sk-（在 doubaowork2api 面板创建），不是 qtg 的 sk-qtg。
     'doubaowork': ('http://127.0.0.1:18789',
                    '/opt/workbuddy-manager/engine/secrets/doubaowork_upstream_key'),
+    # CodeArts（第五平台）：直连 codearts2api 的 OpenAI 兼容数据面。
+    # 密钥是**上游自己的** API Key（`CA2A_API_KEY`），不是 qtg 的 sk-。
+    'codearts': ('http://127.0.0.1:7866',
+                 '/opt/workbuddy-manager/engine/secrets/codearts_upstream_key'),
 }
 _THREEWAY_ROUTE_FILES = {
     'qoder': '/opt/workbuddy-manager/engine/var/qoder_gateway_base',
     'trae': '/opt/workbuddy-manager/engine/var/trae_gateway_base',
     'doubaowork': '/opt/workbuddy-manager/engine/var/doubaowork_gateway_base',
+    'codearts': '/opt/workbuddy-manager/engine/var/codearts_gateway_base',
 }
 _DYNAMIC_UPSTREAM_LOCK = threading.Lock()
 _DYNAMIC_UPSTREAM_CACHE: dict[str, tuple[tuple[object, ...], str | None]] = {}

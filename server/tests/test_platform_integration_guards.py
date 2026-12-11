@@ -179,6 +179,7 @@ _ENGINE_SWITCHES = {
     'trae_engine': ('aiwork', 'bff'),
     'wb_engine': ('off', 'on'),
     'doubaowork_engine': ('on', 'off'),
+    'codearts_engine': ('off', 'on'),
 }
 _ENGINE_DIRECTORY = Path('/opt/workbuddy-manager/engine/var')
 

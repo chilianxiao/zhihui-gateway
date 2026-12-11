@@ -22,7 +22,7 @@ from ._shared import _rt
 router = APIRouter(prefix="/api", tags=["compat-stats"])
 
 # 2026-11-19：qoder 摘除，豆包工作顶替它的位置（顺序即 UI 显示顺序）。
-PLATFORMS = ("workbuddy", "trae", "doubaowork")
+PLATFORMS = ("workbuddy", "trae", "doubaowork", "codearts")
 
 
 def _platform(request: Request) -> str:

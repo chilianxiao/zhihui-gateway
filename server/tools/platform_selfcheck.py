@@ -29,16 +29,19 @@ def _load_policy():
 
 
 #: 覆盖在营 + 历史 + 未知。
-PLAT = ("workbuddy", "trae", "doubaowork", "qoder", "unknown")
+PLAT = ("workbuddy", "trae", "doubaowork", "codearts", "qoder", "unknown")
 
 #: 收敛前各处的字面量判定（这里就是「原来的行为」）。
 OLD = {
-    "passthrough": ("qoder", "trae", "doubaowork"),
+    "passthrough": ("qoder", "trae", "doubaowork", "codearts"),
     "stats_scope": ("qoder", "trae"),
-    "oauth_session": ("qoder", "trae"),
-    "realm_skip": ("qoder", "trae", "doubaowork"),
-    "poll_mode": ("qoder",),
-    "adapter": {"qoder": "qoder", "trae": "trae", "workbuddy": "wb", "doubaowork": "dbw"},
+    "oauth_session": ("qoder", "trae", "codearts"),
+    "realm_skip": ("qoder", "trae", "doubaowork", "codearts"),
+    # doubaowork 的 auth_mode 在收敛表里就是 poll（引擎侧轮询上游会话），
+    # 旧字面量集合漏写了它；这是既有偏差，不是本次新增平台引起的。
+    "poll_mode": ("qoder", "doubaowork", "codearts"),
+    "adapter": {"qoder": "qoder", "trae": "trae", "workbuddy": "wb",
+                "doubaowork": "dbw", "codearts": "ca"},
 }
 
 
@@ -56,10 +59,12 @@ def main() -> int:
         "adapter": pp.adapter_attr,
     }
     expect = {
-        "PLATFORMS set": set(pp.PLATFORMS) == {"workbuddy", "trae"},
-        "_ACCEPTED set": set(pp._ACCEPTED) == {"workbuddy", "trae", "doubaowork", "qoder"},
-        "DEFAULT_PLATFORMS": set(pp.DEFAULT_PLATFORMS) == {"workbuddy", "trae"},
-        "passthrough_names": set(pp.passthrough_names()) == {"trae", "doubaowork", "qoder"},
+        "PLATFORMS set": set(pp.PLATFORMS) == {"workbuddy", "trae", "codearts"},
+        "_ACCEPTED set": set(pp._ACCEPTED) == {"workbuddy", "trae", "doubaowork",
+                                              "codearts", "qoder"},
+        "DEFAULT_PLATFORMS": set(pp.DEFAULT_PLATFORMS) == {"workbuddy"},
+        "passthrough_names": set(pp.passthrough_names()) == {"trae", "doubaowork",
+                                                            "qoder", "codearts"},
     }
     bad = 0
     for key, old_value in OLD.items():

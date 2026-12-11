@@ -25,7 +25,7 @@ class AdapterResolutionTests(unittest.TestCase):
     def _rt(self):
         """每个平台的适配器都给一个哨兵对象，缺分支时断言能看出来。"""
         return SimpleNamespace(
-            qoder=object(), trae=object(), wb=object(), dbw=object(),
+            qoder=object(), trae=object(), wb=object(), dbw=object(), ca=object(),
         )
 
     def test_every_platform_resolves_to_its_adapter(self):

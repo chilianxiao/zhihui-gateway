@@ -44,7 +44,8 @@ router = APIRouter(prefix="/api", tags=["compat"])
 # `rt.trae if platform == 'trae' else rt.qoder` 这种把第四平台派给 Qoder 的
 # 二元选择（那会让豆包工作的账号被拿去问 Qoder 刷新令牌）。
 _ADAPTER_ATTR = {'qoder': 'qoder', 'trae': 'trae',
-                 'workbuddy': 'wb', 'doubaowork': 'dbw'}
+                 'workbuddy': 'wb', 'doubaowork': 'dbw',
+                 'codearts': 'ca'}
 
 
 def _adapter_of(rt: Any, platform: str):
@@ -338,7 +339,7 @@ async def compat_logs(
         return await _wb_logs(rt, days, status, page, size or limit or 20, offset)
     # 必须列出**所有**由 qtgcore 托管的平台。落进 else 的 `plat=""` 是
     # 「不过滤」——那会让豆包工作的日志页显示全网关（Qoder/Trae/豆包）的流水。
-    if plat not in ("qoder", "trae", "doubaowork"):
+    if plat not in ("qoder", "trae", "doubaowork", "codearts"):
         plat = ""
     rows = rt.store.list_requests(1000, platform=plat)
     since = _time.time() - max(1, min(90, days)) * 86400
@@ -678,6 +679,8 @@ def _platform_rows(request: Request, agg) -> tuple[str, list]:
         return plat, list(agg.wb_accounts)
     if plat == "doubaowork":
         return plat, list(agg.doubaowork_accounts)
+    if plat == "codearts":
+        return plat, list(agg.codearts_accounts)
     return "", all_accounts(agg)
 
 
@@ -713,6 +716,8 @@ def _adapter_for(rt, platform: str):
         return getattr(rt, "wb", None)
     if platform == "doubaowork":
         return getattr(rt, "dbw", None)
+    if platform == "codearts":
+        return getattr(rt, "ca", None)
     return None
 
 
@@ -854,7 +859,8 @@ async def compat_account_disabled(request: Request, file: str) -> Dict[str, Any]
         # 标出**这个平台自己的**开关名：原来四个平台都写 QTG_WB_ENGINE=off，
         # 豆包工作的人照着去关 workbuddy，排查方向直接错。
         env = {"workbuddy": "QTG_WB_ENGINE", "qoder": "QTG_QODER_ENGINE",
-               "trae": "QTG_TRAE_ENGINE", "doubaowork": "QTG_DOUBAOWORK_ENGINE"}.get(
+               "trae": "QTG_TRAE_ENGINE", "doubaowork": "QTG_DOUBAOWORK_ENGINE",
+               "codearts": "QTG_CODEARTS_ENGINE"}.get(
                    platform, "该平台引擎")
         # 前端读的是 `ok`（见 lib/api.ts 的 setDisabled 类型），不是 `success`。
         # 原来只给 success，前端拿不到 ok 就当成失败但**不显示原因**。
@@ -913,7 +919,7 @@ async def compat_account_delete(request: Request, file: str) -> Dict[str, Any]:
     platform, uid = _split_file(file)
     adapter = _adapter_for(rt, platform)
 
-    if platform in ("doubaowork", "trae") and adapter is not None:
+    if platform in ("doubaowork", "trae", "codearts") and adapter is not None:
         delete_many = getattr(adapter, "delete_accounts", None)
         if callable(delete_many):
             try:
@@ -1312,6 +1318,7 @@ async def compat_accounts_export(request: Request) -> Response:
         "trae": agg.trae_accounts,
         "workbuddy": agg.wb_accounts,
         "doubaowork": agg.doubaowork_accounts,
+        "codearts": agg.codearts_accounts,
     }.get(plat, [])
     payload = [
         {"platform": a.platform, "uid": a.uid, "name": a.name, "realm": a.realm,

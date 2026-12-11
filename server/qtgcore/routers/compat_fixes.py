@@ -35,7 +35,7 @@ router = APIRouter(prefix="/api", tags=["compat-fixes"])
 # 注意顺序就是 UI 里的显示顺序 —— 豆包放在原来 qoder 的第一位。
 # 显示顺序：WorkBuddy 第一（主力平台）、Trae 第二、豆包工作第三。
 # **不要**把它跟下面的 `UPSTREAM_IDS` 编号对齐 —— 编号是外部契约，不随显示顺序变。
-PLATFORMS = ("workbuddy", "trae", "doubaowork")
+PLATFORMS = ("workbuddy", "trae", "doubaowork", "codearts")
 
 # 平台 → upstream_id（**唯一来源**，别处一律引用这里）。
 #
@@ -48,8 +48,8 @@ PLATFORMS = ("workbuddy", "trae", "doubaowork")
 #   doubaowork = 1  ← 顶替已摘除的 qoder，不留空洞
 #   trae       = 2  ← 保持不变
 #   workbuddy  = 3  ← 保持不变
-_UPID = {"doubaowork": 1, "trae": 2, "workbuddy": 3}
-_UPNAME = {1: "豆包工作", 2: "Trae", 3: "WorkBuddy"}
+_UPID = {"doubaowork": 1, "trae": 2, "workbuddy": 3, "codearts": 4}
+_UPNAME = {1: "豆包工作", 2: "Trae", 3: "WorkBuddy", 4: "CodeArts"}
 
 _SERIES = (
     ("auto", "Auto"), ("qwen", "Qwen"), ("deepseek", "DeepSeek"),
@@ -238,9 +238,10 @@ async def _load_models(rt, platform: str | None = None) -> Dict[str, Any]:
     两道防线，避免下次再加平台时又只在一边漏。
     """
     result: Dict[str, Any] = {"qoder": [], "trae": [], "workbuddy": [],
-                              "doubaowork": [], "errors": []}
+                              "doubaowork": [], "codearts": [], "errors": []}
     for name, attribute in (('qoder', 'qoder'), ('trae', 'trae'),
-                            ('workbuddy', 'wb'), ('doubaowork', 'dbw')):
+                            ('workbuddy', 'wb'), ('doubaowork', 'dbw'),
+                            ('codearts', 'ca')):
         if platform is not None and platform != name:
             continue
         adapter = getattr(rt, attribute, None)
@@ -262,6 +263,7 @@ _UPSTREAM_KEY_FILES = {
     "qoder": "/opt/workbuddy-manager/engine/secrets/qoder_upstream_key",
     "trae": "/opt/workbuddy-manager/engine/secrets/aiwork_api_key",
     "doubaowork": "/opt/workbuddy-manager/engine/secrets/doubaowork_upstream_key",
+    "codearts": "/opt/workbuddy-manager/engine/secrets/codearts_upstream_key",
 }
 
 
@@ -344,6 +346,8 @@ async def fixed_upstreams(request: Request) -> Dict[str, Any]:
             str(Path(rt.settings.trae_data_dir) / "accounts"), "aiwork-server"),
         row(_UPID["workbuddy"], "workbuddy", "WorkBuddy", w, False,
             rt.settings.wb_api_base, str(rt.settings.wb_auths_dir), "workbuddy2api"),
+        row(_UPID["codearts"], "codearts", "CodeArts", list(agg.codearts_accounts),
+            False, rt.settings.codearts_base, "/opt/codearts2api/auths", "codearts2api"),
     ]
     plat = _platform(request)
     want = _UPID.get(plat)
@@ -353,7 +357,7 @@ async def fixed_upstreams(request: Request) -> Dict[str, Any]:
     host = (request.headers.get("host") or "").split(":")[0]
     proto = request.headers.get("x-forwarded-proto") or "http"
     _seg = {"qoder": "/qoder/v1", "trae": "/trae/v1", "workbuddy": "/v1",
-            "doubaowork": "/doubaowork/v1"}.get(plat, "/v1")
+            "doubaowork": "/doubaowork/v1", "codearts": "/codearts/v1"}.get(plat, "/v1")
     public = f"{proto}://{host}{_seg}" if host else ""
     for it in items:
         it["public_url"] = public
@@ -378,6 +382,8 @@ def _rows_of(agg, upstream_id: Optional[int]):
         return list(agg.trae_accounts)
     if upstream_id == 3:
         return list(agg.wb_accounts)
+    if upstream_id == 4:
+        return list(agg.codearts_accounts)
     return all_accounts(agg)
 
 
@@ -385,7 +391,7 @@ def _upstream_name(upstream_id: Optional[int]) -> str:
     return UPSTREAM_NAMES.get(upstream_id, "豆包工作 / Trae / WorkBuddy")
 
 
-_PLAT_TO_UPSTREAM = {"doubaowork": 1, "trae": 2, "workbuddy": 3}
+_PLAT_TO_UPSTREAM = {"doubaowork": 1, "trae": 2, "workbuddy": 3, "codearts": 4}
 
 
 def _resolve_upstream_id(request: Request, upstream_id: Optional[int]) -> Optional[int]:
@@ -425,9 +431,17 @@ _CAP_MATRIX = {
                    "verified": {"checkin": True, "accounts": True, "delete": True},
                    "note": "账号在上游 doubaowork2api 面板维护；签到走豆包官方接口"
                            "（2026-11-16 真机端到端验证通过）"},
+    # CodeArts 的能力全部来自上游 codearts2api 的 `/admin/api/*`：
+    # 启停、清冷却、签到、保活、删除、OAuth 都有真实端点；密钥只有一把数据面
+    # key，没有「多密钥」概念，所以 save_keys=False。
+    "codearts": {"readonly": False, "checkin": True, "refresh_account": True,
+                 "set_account": True, "add_account": True, "delete_account": True,
+                 "save_keys": False, "oauth": True, "agents": False, "alerts": False,
+                 "note": "账号在上游 codearts2api 授权；签到/续期/启停由 qtg 转发上游接口"},
 }
 _NAME = {"trae": "Trae", "workbuddy": "WorkBuddy",
-         "doubaowork": "\u8c46\u5305\u5de5\u4f5c"}
+         "doubaowork": "\u8c46\u5305\u5de5\u4f5c",
+         "codearts": "CodeArts"}
 # 编号来自文件顶部的 `_UPID`（唯一来源），这里不再重复定义。
 
 

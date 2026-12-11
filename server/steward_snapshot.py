@@ -217,7 +217,8 @@ async def collect(runtime):
     # 「qoder: unknown」，而那不是一个故障，是「这个平台已经不存在了」。
     platforms = await asyncio.gather(*(platform_fact(name, getattr(runtime, attribute, None))
                                        for name, attribute in (('workbuddy', 'wb'),
-                                                               ('trae', 'trae'), ('doubaowork', 'dbw'))))
+                                                               ('trae', 'trae'), ('doubaowork', 'dbw'),
+                                                               ('codearts', 'ca'))))
     return {**local, 'platforms': platforms}
 
 

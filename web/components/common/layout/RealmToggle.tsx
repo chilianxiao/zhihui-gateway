@@ -86,6 +86,7 @@ const REALM_NOTE_KEY: Record<Platform, string> = {
   trae: 'addAccount.traeGlobalUnsupported',
   qoder: 'realm.qoderNote',
   doubaowork: 'realm.doubaoworkNoRealm',
+  codearts: 'realm.codeartsNoRealm',
 };
 
 export function RealmNote({className}: {className?: string}) {

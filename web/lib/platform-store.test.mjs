@@ -73,8 +73,8 @@ console.log('默认值与显式选择：');
   check('never-chosen platform is not explicit', store.explicit(), null);
   // 已下线平台与大小写错写都必须是未知值：放行它们等于让请求带着死平台头出去。
   check('isPlatform rejects retired and malformed values',
-    [isPlatform('Qoder'), isPlatform('qoder'), isPlatform('trae'), isPlatform('doubaowork'), isPlatform(null)],
-    [false, false, false, false, false]);
+    [isPlatform('Qoder'), isPlatform('qoder'), isPlatform('doubaowork'), isPlatform(null)],
+    [false, false, false, false]);
   check('isPlatform accepts the live enum',
     PLATFORMS.map((p) => isPlatform(p)),
     PLATFORMS.map(() => true));
@@ -106,8 +106,8 @@ console.log('水合：不重复请求的关键：');
 {
   // 脏值：修正为默认值（并落盘），不能让非法值一路发到后端
   // 用已下线平台的旧值当脏值：这正是线上会残留的真实形态
-  // （用户 11-22 之前的标签页里存的可能是 trae 或 qoder）。
-  for (const stale of ['trae', 'qoder', 'Qoder-Legacy', 'doubaowork']) {
+  // （用户 11-22 之前的标签页里存的可能是 qoder）。
+  for (const stale of ['qoder', 'Qoder-Legacy', 'doubaowork']) {
     const storage = fakeStorage({[PLATFORM_STORAGE_KEY]: stale});
     const store = createPlatformStore({storage});
     check(`stale "${stale}" ignored for requests`, store.explicit(), null);
@@ -153,7 +153,7 @@ console.log('用户选择：');
   store.subscribe(() => {
     notifications += 1;
   });
-  for (const retired of ['trae', 'qoder', 'doubaowork']) {
+  for (const retired of ['qoder', 'doubaowork']) {
     store.set(retired);
     check(`set("${retired}") is ignored`, store.peek(), DEFAULT_PLATFORM);
   }
@@ -193,8 +193,8 @@ console.log('跨标签页（storage 事件）：');
   store.setFromStorageValue('not-a-platform');
   check('invalid storage event value -> default', store.peek(), DEFAULT_PLATFORM);
 
-  // 已下线平台从别的标签页进来（老标签页还在用 trae）：自愈成默认值
-  store.setFromStorageValue('trae');
+  // 已下线平台从别的标签页进来（老标签页还在用 qoder）：自愈成默认值
+  store.setFromStorageValue('qoder');
   check('retired storage event value -> default', store.peek(), DEFAULT_PLATFORM);
 }
 
@@ -225,23 +225,26 @@ console.log('存储被禁 / 无痕：');
   check('null storage: hydrate keeps explicit choice', (store.hydrate(), store.peek()), DEFAULT_PLATFORM);
 }
 
-console.log('平台枚举：只剩 WorkBuddy：');
+console.log('平台枚举：WorkBuddy / Trae / CodeArts：');
 {
   // 2026-11-22：qoder 与 doubaowork 下线。
-  // 2026-11-23：trae 下线，网关收敛到一条线。
-  // 枚举收窄本身不能改变默认值：平台减少不等于默认平台换人。
-  check('PLATFORMS 只剩一个平台', PLATFORMS.length, 1);
+  // 2026-12-08：trae 重新接回 aiwork-server。
+  // 2026-12-11：codearts 接入（上游 codearts2api）。
+  // 枚举变化本身不能改变默认值：平台增减不等于默认平台换人。
+  check('PLATFORMS 数量', PLATFORMS.length, 3);
   check('PLATFORMS 含 workbuddy', PLATFORMS.includes('workbuddy'), true);
-  check('PLATFORMS 不含 trae（已下线）', PLATFORMS.includes('trae'), false);
+  check('PLATFORMS 含 trae', PLATFORMS.includes('trae'), true);
+  check('PLATFORMS 含 codearts', PLATFORMS.includes('codearts'), true);
   check('PLATFORMS 不含 qoder（已下线）', PLATFORMS.includes('qoder'), false);
-  check('PLATFORMS 不含 doubaowork（已下线）', PLATFORMS.includes('doubaowork'), false);
-  check('isPlatform 拒绝 trae', isPlatform('trae'), false);
+  check('PLATFORMS 不含 doubaowork（未启用）', PLATFORMS.includes('doubaowork'), false);
+  check('isPlatform 接受 trae', isPlatform('trae'), true);
+  check('isPlatform 接受 codearts', isPlatform('codearts'), true);
   check('isPlatform 拒绝 qoder', isPlatform('qoder'), false);
   check('isPlatform 拒绝 doubaowork', isPlatform('doubaowork'), false);
   check('DEFAULT_PLATFORM 仍是 workbuddy', DEFAULT_PLATFORM, 'workbuddy');
 
   // 持久化里是已下线平台时，水合必须自愈成默认值（不能让死值一直发到后端）
-  for (const retired of ['trae', 'doubaowork']) {
+  for (const retired of ['qoder', 'doubaowork']) {
     const persisted = fakeStorage();
     persisted.setItem(PLATFORM_STORAGE_KEY, retired);
     const hydrating = createPlatformStore({storage: persisted});

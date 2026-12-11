@@ -67,7 +67,8 @@ export function ModelWhitelistInput({
   /** 只看上游标注为「限时免费」的模型（issue #208）；tags 缺失时按不在免费目录处理 */
   const [freeOnly, setFreeOnly] = useState(false);
   const [failed, setFailed] = useState(false);
-  const needTrae = platforms.includes('trae');
+  /** 直连上游平台各有一份自己的清单（Trae / CodeArts），逐组去拉 */
+  const directPlatforms = platforms.filter((p) => p === 'trae' || p === 'codearts');
   const needWorkbuddy = platforms.length === 0 || platforms.includes('workbuddy');
 
   /** 勾选/取消：按当前顺序重建字符串（去重，保持用户看到的次序） */
@@ -99,10 +100,11 @@ export function ModelWhitelistInput({
         jobs.push(modelApi.catalog('global')
           .then((r) => ({key: 'global', label: t('realm.global'), models: r.models})));
       }
-      if (needTrae) {
-        // 必须带平台头：后端按平台返回清单，拿 WorkBuddy 的目录当 Trae 候选会选错。
-        jobs.push(modelApi.catalogForPlatform('trae')
-          .then((r) => ({key: 'trae', label: 'Trae', models: r.models})));
+      for (const p of directPlatforms) {
+        // 必须带平台头：后端按平台返回清单，拿 WorkBuddy 的目录当别家的候选会选错。
+        const label = p === 'trae' ? 'Trae' : 'CodeArts';
+        jobs.push(modelApi.catalogForPlatform(p)
+          .then((r) => ({key: p, label, models: r.models})));
       }
       const settled = await Promise.allSettled(jobs);
       const groups = settled

@@ -195,6 +195,7 @@
     "cnTitle": "中國版（codebuddy.cn）",
     "globalTitle": "國際版（workbuddy.ai）",
     "doubaoworkNoRealm": "豆包工作不分國內／國際版本，這個切換對它不生效",
+    "codeartsNoRealm": "CodeArts 不分國內／國際版本，這個切換對它不生效",
     "note": "目前為**國際版**檢視（workbuddy.ai）。國際版**沒有簽到 / 貓貓旅行 / 開學季 / 夜貓任務**（積分只來自一次性 trial），保活與活躍回報照常執行，因此任務類頁面紀錄較少屬正常，並非資料遺失。"
   },
   "format": {
@@ -2107,6 +2108,8 @@
     "traeHint": "Trae · 目前支援中國版回呼授權",
     "doubaoworkHint": "豆包工作 · 訂閱額度接入，帳號池與冷卻由上游引擎管理",
     "doubaoworkShort": "豆包工作",
+    "codeartsHint": "CodeArts · 華為雲碼道，帳號池與續期由上游引擎管理",
+    "codeartsShort": "CodeArts",
     "disabledNotice": "目前平台的引擎尚未啟用，這個頁面不會顯示帳號或資料；這不代表帳號遺失。",
     "notEnabledAction": "這不是故障：網路與閘道都正常。開啟對應引擎後重新整理本頁即可。",
     "notEnabledTitle": "平台未啟用",

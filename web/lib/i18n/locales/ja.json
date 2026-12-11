@@ -195,6 +195,7 @@
     "cnTitle": "中国版（codebuddy.cn）",
     "globalTitle": "グローバル版（workbuddy.ai）",
     "doubaoworkNoRealm": "Doubao Work に中国版／国際版の区分はなく、この切り替えは効きません",
+    "codeartsNoRealm": "CodeArts に中国版／国際版の区分はなく、この切り替えは効きません",
     "note": "現在は**グローバル版**（workbuddy.ai）を表示しています。グローバル版には**毎日チェックイン / 猫の旅行 / 新学期 / 夜猫タスク**がありません（クレジットは一度きりの trial のみ）。キープアライブとアクティビティ報告は通常どおり実行されるため、タスク記録が少なくても正常で、データ消失ではありません。"
   },
   "format": {
@@ -2107,6 +2108,8 @@
     "traeHint": "Trae · 現在は中国版のコールバック認証に対応",
     "doubaoworkHint": "Doubao Work（豆包工作）· サブスク枠を上流エンジンのアカウントプール経由で接続",
     "doubaoworkShort": "Doubao Work",
+    "codeartsHint": "CodeArts · Huawei Cloud CodeArts Agent。アカウントプールとトークン更新は上流エンジンが管理します",
+    "codeartsShort": "CodeArts",
     "disabledNotice": "このプラットフォームのエンジンは有効化されていません。アカウントやデータは表示されませんが、アカウントが失われたわけではありません。",
     "notEnabledAction": "故障ではありません。ネットワークとゲートウェイは正常です。エンジンを有効にして再読み込みしてください。",
     "notEnabledTitle": "プラットフォームが有効になっていません",

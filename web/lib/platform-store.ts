@@ -37,16 +37,18 @@
  * - `trae` 于 2026-11-23 主动下线；2026-12-08 本地部署重新接回 aiwork-server
  *   后重新启用（`platformpolicy.PLATFORMS` 同步放行）。
  * - `doubaowork`（豆包工作）引擎长期处于关闭态，从未进入枚举。
+ * - `codearts`（华为云码道）于 2026-12-11 接入：上游是 codearts2api，
+ *   数据面直连 `127.0.0.1:7866`，与 WorkBuddy/Trae 并列在切换器里。
  * - 但 `Platform` **类型**仍保留这些历史值，是因为代码里还有 `platform === 'trae'`
  *   这类分支（统计口径、账号导入对话框、i18n 标签等）。把类型也删掉会引发一大片
  *   编译错误，而那些分支在「UI 永远不产出这些值」的前提下是**死代码**，留着无害。
  *
  * 判断「在不在用」请一律看 `PLATFORMS`，不要看 `Platform` 类型。
  */
-export type Platform = 'qoder' | 'trae' | 'workbuddy' | 'doubaowork';
+export type Platform = 'qoder' | 'trae' | 'workbuddy' | 'doubaowork' | 'codearts';
 
 // 顺序即 UI 显示顺序。
-export const PLATFORMS: readonly Platform[] = ['workbuddy', 'trae'] as const;
+export const PLATFORMS: readonly Platform[] = ['workbuddy', 'trae', 'codearts'] as const;
 
 /** 与 `PlatformProvider`、axios 拦截器共用的存储键（沿用线上既有键，不迁移）。 */
 export const PLATFORM_STORAGE_KEY = 'qtg.platform';

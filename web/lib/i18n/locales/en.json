@@ -195,6 +195,7 @@
     "cnTitle": "China edition (codebuddy.cn)",
     "globalTitle": "Global edition (workbuddy.ai)",
     "doubaoworkNoRealm": "Doubao Work has no China/international split; this switch does not affect it",
+    "codeartsNoRealm": "CodeArts has no China/international split; this switch does not affect it",
     "note": "You are viewing the **Global edition** (workbuddy.ai). It has **no daily check-in / cat travel / back-to-school / night-cat tasks** (credits come only from the one-off trial). Keep-alive and activity reporting still run, so fewer task records are expected — nothing is missing."
   },
   "format": {
@@ -2134,6 +2135,8 @@
     "traeHint": "Trae · China callback authorization is currently supported",
     "doubaoworkHint": "Doubao Work · Subscription quota via the upstream engine's account pool",
     "doubaoworkShort": "Doubao Work",
+    "codeartsHint": "CodeArts · Huawei Cloud CodeArts Agent; the account pool and token renewal are managed by the upstream engine",
+    "codeartsShort": "CodeArts",
     "disabledNotice": "This platform's engine is not enabled, so no accounts or data will appear here. That does not mean the accounts are gone.",
     "notEnabledAction": "This is not a failure: the network and gateway are fine. Enable the engine and reload this page.",
     "notEnabledTitle": "Platform not enabled",

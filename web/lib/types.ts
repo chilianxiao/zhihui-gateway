@@ -449,7 +449,7 @@ export interface UpstreamEndpoint {
 }
 
 export interface ApiKey {
-  platforms?: Array<'workbuddy' | 'qoder' | 'trae' | 'doubaowork'>;
+  platforms?: Array<'workbuddy' | 'qoder' | 'trae' | 'doubaowork' | 'codearts'>;
   platform_policy_valid?: boolean;
   request_policy_valid?: boolean;
   request_policy_errors?: string[];

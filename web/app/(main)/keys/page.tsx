@@ -65,10 +65,10 @@ import {
  * 不影响授权语义。授权语义由后端决定。
  *
  * 2026-11-19：qoder 已摘除（官方不再送积分）。
- * 2026-12-08：trae 重新启用（本地部署接的是 aiwork-server），复选框为
- * WorkBuddy / Trae 两项。
+ * 2026-12-08：trae 重新启用（本地部署接的是 aiwork-server）。
+ * 2026-12-11：codearts 接入，复选框为 WorkBuddy / Trae / CodeArts 三项。
  */
-const KEY_PLATFORM_OPTIONS = ['workbuddy', 'trae'] as const;
+const KEY_PLATFORM_OPTIONS = ['workbuddy', 'trae', 'codearts'] as const;
 
 /**
  * 平台显示名。
@@ -84,6 +84,7 @@ const PLATFORM_LABELS: Partial<Record<Platform, string>> = {
   doubaowork: 'Doubao Work',
   trae: 'Trae',
   workbuddy: 'WorkBuddy',
+  codearts: 'CodeArts',
   // qoder 已摘除（2026-11-19）：不再出现在可选列表里，但旧密钥数据里可能仍有，
   // 展示时保留一个名字总比露出原始 id 好。
   qoder: 'Qoder',

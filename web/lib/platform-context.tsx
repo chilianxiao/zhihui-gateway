@@ -123,6 +123,7 @@ export const PLATFORM_LABEL: Record<Platform, string> = {
   qoder: 'Qoder',
   trae: 'Trae',
   doubaowork: 'Doubao Work',
+  codearts: 'CodeArts',
 };
 
 

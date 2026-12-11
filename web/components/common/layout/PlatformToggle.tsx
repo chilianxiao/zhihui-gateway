@@ -1,6 +1,6 @@
 'use client';
 
-import {Cloud, Sparkles, type LucideIcon} from 'lucide-react';
+import {Boxes, Cloud, Sparkles, type LucideIcon} from 'lucide-react';
 import {motion} from 'motion/react';
 
 import {usePlatform, type Platform} from '@/lib/platform-context';
@@ -31,6 +31,12 @@ export function PlatformToggle({compact = false}: {compact?: boolean}) {
       label: 'Trae',
       title: t('platform.traeHint'),
       icon: Sparkles,
+    },
+    {
+      id: 'codearts',
+      label: 'CodeArts',
+      title: t('platform.codeartsHint'),
+      icon: Boxes,
     },
   ];
 

@@ -1176,6 +1176,28 @@ async def compat_checkin_all(request: Request) -> Dict[str, Any]:
                     "no_reward": 0,
                     "unsupported": bool(outcome.get("unsupported"))}
         results += _batch_results(outcome)
+    if plat in ("", "codearts"):
+        c = getattr(rt, "ca", None)
+        if c is None:
+            if plat == "codearts":
+                return {"total": 0, "succeeded": 0, "already": 0, "skipped": 0,
+                        "results": [], "unsupported": True, "no_reward": 0,
+                        "message": "CodeArts 平台未启用（QTG_CODEARTS_ENGINE=off），未执行任何签到"}
+        else:
+            try:
+                outcome = await c.checkin()
+            except Exception as exc:  # noqa: BLE001 - 上游失败如实报，不中断其它平台
+                results.append({"nickname": "CodeArts", "ok": False,
+                                "message": str(exc)[:160], "code": None})
+            else:
+                # 上游已经返回标准契约（results/message/succeeded/failed），
+                # 不再二次包装，避免把 reward/状态压平。
+                if isinstance(outcome, dict) and outcome.get("results") is not None:
+                    return {**outcome,
+                            "skipped": int(outcome.get("failed") or 0),
+                            "no_reward": 0,
+                            "unsupported": bool(outcome.get("unsupported"))}
+                results += _batch_results(outcome)
     # 前端契约（lib/api.ts checkinAll）：total 只算「本次真正发起签到」的账号，
     # 今天已签的进 already、不适用的进 skipped —— 它们既不算成功也不算失败。
     already_rows = [r for r in results if r.get("already")]

@@ -1176,7 +1176,10 @@ async def compat_checkin_all(request: Request) -> Dict[str, Any]:
                     "no_reward": 0,
                     "unsupported": bool(outcome.get("unsupported"))}
         results += _batch_results(outcome)
-    if plat in ("", "codearts"):
+    # 只在明确选中 CodeArts 时执行，不能并进 plat == ""：下面「带 results 就直接
+    # return」的分支会把前面 Qoder/Trae 已经累积的签到结果整个丢掉（签到其实已经
+    # 执行了，只是返回值里看不到）。豆包分支同理，也只认显式平台。
+    if plat == "codearts":
         c = getattr(rt, "ca", None)
         if c is None:
             if plat == "codearts":

@@ -37,6 +37,7 @@ OpenAI 兼容数据面。qtg 在这里的角色与 Trae/豆包工作**同构**�
 """
 from __future__ import annotations
 
+import copy
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -44,6 +45,9 @@ from typing import Any, Dict, List, Optional
 from ..errors import UpstreamError
 from ..config import Settings
 from .base import BaseAdapter
+
+#: `/v1/models` 结果的缓存时长（秒）。为什么必须有，见 `CodeArtsAdapter.models`。
+MODELS_CACHE_TTL = 600.0
 
 
 def _text(value: Any, limit: int = 300) -> str:
@@ -68,6 +72,8 @@ class CodeArtsAdapter(BaseAdapter):
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings.codearts_base, settings)
         self.cfg = settings
+        # (取到时的 monotonic 秒, 结果)。None = 还没有缓存。
+        self._models_cache: tuple[float, Dict[str, Any]] | None = None
 
     # ---------------------------------------------------------------- 鉴权
     def _credentials(self) -> str:
@@ -135,11 +141,27 @@ class CodeArtsAdapter(BaseAdapter):
         }
 
     async def models(self) -> Dict[str, Any]:
-        """`/v1/models`：OpenAI 形状，字段名与 qtg 的 `_norm_models` 兼容。"""
+        """`/v1/models`：OpenAI 形状，字段名与 qtg 的 `_norm_models` 兼容。
+
+        结果缓存 `MODELS_CACHE_TTL` 秒（2026-12-12）。上游每收到一次 `/v1/models`，
+        都会在后台对「还没有可用性结论」的账号×模型各发一次**真实的最小补全**
+        （codearts2api `handler.go`：`modelList` → `probeUnknownAsync` → `runProbes`），
+        而结论 30 分钟就过期。面板的「模型」「模型目录」「聊天测试台」三个端点都
+        走这里，等于每打开一次页面就烧一次积分——和摘掉定时探测器要解决的是同一个
+        问题，当时漏了这条按需触发的路径。根因要在 Go 侧修；这里先让管理端在缓存
+        期内最多问上游一次。拿不到结果不缓存，下一次照常重试。
+        """
+        now = time.monotonic()
+        cached = self._models_cache
+        if cached is not None and now - cached[0] < MODELS_CACHE_TTL:
+            # 调用方拿到的是可以随意改的普通 dict，深拷贝一份，别让它原地改写缓存
+            return copy.deepcopy(cached[1])
         body = await self._api("GET", "/v1/models", required=False)
         if not isinstance(body, dict) or not isinstance(body.get("data"), list):
             return {"data": []}
-        return {"data": body["data"]}
+        out = {"data": body["data"]}
+        self._models_cache = (now, out)
+        return copy.deepcopy(out)
 
     async def usage(self, days: int = 14) -> Dict[str, Any]:
         """**如实报不支持**。

@@ -634,8 +634,13 @@ class ExportRequiresSessionTest(unittest.TestCase):
             query_params={},
             state=SimpleNamespace(),
         )
+        # 替身聚合对象的字段要与 `service.Aggregate` 同步：实现里那个字典字面量会
+        # 一次性取全部字段，替身少一个就 AttributeError，用例直接报错，也就不再守着
+        # 「导出不含凭据」。2026-12-11 接入 CodeArts 时实现加了 codearts_accounts
+        # 而这里没跟上，这条守卫因此失效了一天多才被发现。再加平台时记得同步。
         aggregate = SimpleNamespace(trae_accounts=[account], qoder_accounts=[],
-                                    wb_accounts=[], doubaowork_accounts=[])
+                                    wb_accounts=[], doubaowork_accounts=[],
+                                    codearts_accounts=[])
         with patch('server.qtgcore.service.build_pool_snapshot',
                    new=AsyncMock(return_value=aggregate)):
             response = asyncio.run(compat.compat_accounts_export(request))

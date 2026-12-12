@@ -14,9 +14,14 @@ Trae 的令牌续期不在管理端做，而在 aiwork（Rust 引擎，127.0.0.1
 
 每 10 分钟读一次 aiwork 的 `scheduler_status`，取出 `trae-jwt-renew` 那一项：
 
-  · `last_run_ts` 比上次见到的更大 → 说明真的跑过一轮，落一条任务日志；
+  · 最近一次执行（成功看 `last_run_ts`、失败看 `last_fail_ts`，取较大的）比上次
+    见到的更新 → 说明又跑了一轮，落一条任务日志（成功 ok，失败 warn）；
   · 首次启动（本端没有任何记录）→ 把**最近一次**的结果补一条并标明「最近一次」，
     让用户立刻能看见，而不是等到明天 05:30 才有第一条。
+
+2026-12-12 修了两处：一是失败也留痕——aiwork 写状态是整条覆盖，失败的那条不带
+`last_run_ts`，原先只盯这一个字段，失败会被当成「尚无执行记录」静默跳过；
+二是失败判定改读结构化的 `last_ok`，原先是在摘要文案里找「失败 0」。
 
 ## 不做什么
 
@@ -42,7 +47,7 @@ POLL_SECONDS = 600
 #: 启动后先等一会儿再首次巡检：让 lifespan 里其它初始化（上游连接、锁）先就位。
 FIRST_TICK_DELAY_SECONDS = 20
 
-#: 已见到的 `last_run_ts`（毫秒）。0 = 从未记录（首次启动）。
+#: 已见到的水位（毫秒，`max(last_run_ts, last_fail_ts)`）。0 = 从未记录（首次启动）。
 _SEEN_SETTING = 'trae_jwt_renew.seen_ts'
 
 _loop_task: asyncio.Task | None = None
@@ -113,10 +118,36 @@ async def status(rt) -> dict:
         'time': row.get('time'),
         'mode': row.get('mode'),
         'last_run_ts': row.get('last_run_ts'),
+        'last_fail_ts': row.get('last_fail_ts'),
         'last_run_date': row.get('last_run_date'),
         'last_ok': row.get('last_ok'),
         'last_summary': _summary_of(row),
     }
+
+
+def _ts_ms(row: dict, name: str) -> int:
+    """读一个毫秒时间戳字段；缺失或不是数字按 0（= 没有记录）。"""
+    try:
+        value = int(row.get(name) or 0)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _run_failed(ran_at: int, failed_at: int, row: dict) -> bool:
+    """最近一次执行是否失败。
+
+    aiwork 的 `last_ok` 是结构化的布尔值（`scheduler.rs` 的 mark_run / mark_fail
+    都会写），优先读它。老版本 aiwork 不带这个字段时退回按两个时间戳的先后判断：
+    失败时间不早于成功时间，最近一次就是失败；两个都没有就按失败记（宁可多一条
+    警告，不把不知道说成没事）。
+    """
+    last_ok = row.get('last_ok')
+    if isinstance(last_ok, bool):
+        return not last_ok
+    if ran_at or failed_at:
+        return failed_at >= ran_at
+    return True
 
 
 async def tick(rt) -> dict:
@@ -125,39 +156,45 @@ async def tick(rt) -> dict:
     if row is None:
         return {'ok': False, 'reason': 'aiwork 未返回 trae-jwt-renew 状态'}
 
-    try:
-        last_run = int(row.get('last_run_ts') or 0)
-    except (TypeError, ValueError):
-        last_run = 0
-    if last_run <= 0:
+    # 水位取「最近一次成功」与「最近一次失败」里较大的那个。
+    #
+    # aiwork 写状态是整条覆盖：成功（mark_run）写 last_run_ts 并清掉 last_fail_ts；
+    # 失败（mark_fail）写 last_fail_ts，且那条里**没有 last_run_ts**。只看
+    # last_run_ts 的话，失败之后那一格是空的，巡检会把它当成「任务尚无执行记录」。
+    ran_at = _ts_ms(row, 'last_run_ts')
+    failed_at = _ts_ms(row, 'last_fail_ts')
+    mark = max(ran_at, failed_at)
+    if mark <= 0:
         return {'ok': True, 'new': False, 'reason': '任务尚无执行记录'}
 
     seen = _seen()
-    if last_run <= seen:
-        return {'ok': True, 'new': False, 'last_run_ts': last_run}
+    if mark <= seen:
+        return {'ok': True, 'new': False, 'last_run_ts': ran_at,
+                'last_fail_ts': failed_at}
 
+    failed = _run_failed(ran_at, failed_at, row)
     # 首次启动：把最近一次的结果补进去，让用户马上看到状态。
     seeding = seen == 0
     summary = _summary_of(row) or '（上游未给出明细）'
-    when = time.strftime('%m-%d %H:%M', time.localtime(last_run / 1000.0))
+    when = time.strftime('%m-%d %H:%M', time.localtime(mark / 1000.0))
     sched_at = str(row.get('time') or '05:30')
-    failed = '失败 0' not in summary and 'failed 0' not in summary.lower()
+    verb = '失败' if failed else '完成'
     head = f'Trae JWT 自动续期（每日 {sched_at}）'
-    message = (f'{head}· 最近一次 {when}：{summary}' if seeding
-               else f'{head}：{when} 完成，{summary}')
+    message = (f'{head}· 最近一次 {when} {verb}：{summary}' if seeding
+               else f'{head}：{when} {verb}，{summary}')
     db.add_task_logs([{
-        'ts': int(last_run / 1000.0),
+        'ts': int(mark / 1000.0),
         'uid': TASK_KEY,
         'kind': 'keepalive',
         'level': 'warn' if failed else 'ok',
         'credits': 0,
         'message': message,
-        # 同一次调度只记一条（重复巡检命中同一个 last_run_ts 时不重复插入）
-        'dedup_key': f'{TASK_KEY}:{last_run}',
+        # 同一次调度只记一条（重复巡检命中同一个时间戳时不重复插入）
+        'dedup_key': f'{TASK_KEY}:{mark}',
     }])
-    _save_seen(last_run)
-    return {'ok': True, 'new': True, 'last_run_ts': last_run, 'seeding': seeding,
-            'message': message}
+    _save_seen(mark)
+    return {'ok': True, 'new': True, 'last_run_ts': ran_at, 'last_fail_ts': failed_at,
+            'failed': failed, 'seeding': seeding, 'message': message}
 
 
 async def _run(rt) -> None:

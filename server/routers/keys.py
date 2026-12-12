@@ -547,6 +547,28 @@ def _normalise_app(client: str, raw: str) -> str:
     return app
 
 
+#: 直连上游（passthrough）的平台：密钥**只允许其中一个**时，导出的配置走该平台
+#: 自己的入口（baseUrl 用 `/<平台>/v1`、模型用裸名）。
+_DIRECT_EXPORT_PLATFORMS = ('trae', 'codearts')
+
+
+def _export_platform(platforms) -> str:
+    """导出 / 导入配置该走哪个平台入口。
+
+    密钥只允许一个直连平台时走该平台；其余一律 WorkBuddy，包括多平台密钥——
+    `/v1` 是 WorkBuddy 入口，`keysvc.validate` 按「入口平台 ∈ 密钥平台」放行，
+    所以多平台密钥从 `/v1` 进来是合法的。
+
+    只含直连平台的密钥从 `/v1` 进来则会被 403（`platform_not_allowed`）。
+    2026-12-12 之前这里只认 trae：只勾 CodeArts 的密钥被当成 WorkBuddy 导出，
+    客户端每个请求都是 403。
+    """
+    items = [str(x) for x in (platforms or []) if isinstance(x, str)]
+    if len(items) == 1 and items[0] in _DIRECT_EXPORT_PLATFORMS:
+        return items[0]
+    return 'workbuddy'
+
+
 def _config_context(body: ExportIn, request: Request) -> dict:
     """导出与导入共用的参数解析：版本、面板地址、供应商名、模型清单。
 
@@ -559,24 +581,21 @@ def _config_context(body: ExportIn, request: Request) -> dict:
     if realm not in ('cn', 'global'):
         realm = 'cn'
     # 2026-12-08（本地补丁）：供应商命名按密钥平台取品牌，不再一律 WorkBuddy。
-    # 只含 trae 的密钥 -> Trae；其余（含双平台/未知）-> WorkBuddy。
-    _platforms = [str(x) for x in ((resolved or {}).get('platforms') or [])
-                  if isinstance(x, str)]
-    platform = 'trae' if _platforms == ['trae'] else 'workbuddy'
-    brand = 'Trae' if platform == 'trae' else 'WorkBuddy'
+    platform = _export_platform((resolved or {}).get('platforms'))
+    brand = {'trae': 'Trae', 'codearts': 'CodeArts'}.get(platform, 'WorkBuddy')
     _raw_name = str(((resolved or {}).get('name') or 'key')).strip() or 'key'
     _default_name = (brand if _raw_name.lower() in (platform, brand.lower())
                      else f"{brand} {_raw_name}")
-    # 2026-12-08（本地补丁）：Trae 密钥的配置必须走平台前缀与裸模型名：
-    #   · baseUrl 用 .../trae/v1 —— 走 /v1 会按 workbuddy 路由，被密钥平台校验拒绝；
-    #   · 模型去掉 cn: 前缀 —— Trae 上游只认裸名（实测 cn:xxx 返回 400）。
+    # 2026-12-08（本地补丁）：直连平台的密钥，配置必须走平台前缀与裸模型名：
+    #   · baseUrl 用 .../<平台>/v1 —— 走 /v1 会按 workbuddy 路由，被密钥平台校验拒绝；
+    #   · 模型去掉 cn: 前缀 —— 直连上游只认裸名（Trae 实测 cn:xxx 返回 400）。
     _base = keyexport.gateway_base_url(_derive_base_url(request, body.base_url))
     _models = _export_models(body, realm)
     _default = body.default_model.strip() or None
     _windows = _trae_context_windows(_models) if platform == 'trae' else {}
-    if platform == 'trae':
+    if platform != 'workbuddy':
         if _base.endswith('/v1'):
-            _base = _base[:-3] + '/trae/v1'
+            _base = _base[:-3] + f'/{platform}/v1'
         def _bare(m):
             return m[3:] if isinstance(m, str) and m.startswith('cn:') else m
         _models = [_bare(m) for m in _models]
@@ -600,7 +619,8 @@ def _config_context(body: ExportIn, request: Request) -> dict:
 def _client_settings(*, client: str, app: str, token: str, ctx: dict,
                      provider_id: str) -> dict:
     """产出该客户端的配置（cc-switch 的 settings_config / ZCode 的片段）。"""
-    _bare = ctx.get('platform') == 'trae'
+    # 直连平台的模型用裸名（_config_context 已经去过 cn: 前缀，这里不再补）
+    _bare = ctx.get('platform') in _DIRECT_EXPORT_PLATFORMS
     if client == 'ccswitch':
         return keyexport.to_ccswitch(
             token=token, base_url=ctx['base_url'], app=app, name=ctx['name'],
